@@ -3,11 +3,19 @@ import 'package:jarvis_mobile/speech_text.dart';
 
 void main() {
   test('markdown is stripped for speech', () {
-    expect(stripMarkdownForSpeech('**Bold** and *it* `code`'),
-        'Bold and it code');
+    expect(
+      stripMarkdownForSpeech('**Bold** and *it* `code`'),
+      'Bold and it code',
+    );
     expect(stripMarkdownForSpeech('## Title\n- one\n- two'), 'Title\none\ntwo');
-    expect(stripMarkdownForSpeech('see [docs](https://x.y) now'), 'see docs now');
-    expect(stripMarkdownForSpeech('keep snake_case here'), 'keep snake_case here');
+    expect(
+      stripMarkdownForSpeech('see [docs](https://x.y) now'),
+      'see docs now',
+    );
+    expect(
+      stripMarkdownForSpeech('keep snake_case here'),
+      'keep snake_case here',
+    );
     expect(stripMarkdownForSpeech('a ** dangling'), 'a dangling');
   });
 
@@ -18,12 +26,15 @@ void main() {
       'Okay, safe travels! ',
       'Pi is 3.14 roughly, ',
       'and that is fine. ',
-      'Bye'
+      'Bye',
     ]) {
       out.addAll(c.add(tok));
     }
     final rest = c.flush();
-    expect(out, ['Okay, safe travels!', 'Pi is 3.14 roughly, and that is fine.']);
+    expect(out, [
+      'Okay, safe travels!',
+      'Pi is 3.14 roughly, and that is fine.',
+    ]);
     expect(rest, 'Bye');
   });
 

@@ -225,6 +225,39 @@ class PhoneActions(private val activity: Activity, messenger: BinaryMessenger) {
     } catch (e: ActivityNotFoundException) { false }
 
     /**
+     * Open a YouTube video in an app — never the browser if any app can play
+     * it. Returns the package used, or null if only a browser could open it.
+     */
+    private fun openYouTubeVideo(id: String): String? {
+        val watch = Uri.parse("https://www.youtube.com/watch?v=$id")
+        // 1. The official app.
+        if (installed(ytPkg)) {
+            try { launch(Intent(Intent.ACTION_VIEW, watch).setPackage(ytPkg)); return ytPkg }
+            catch (e: ActivityNotFoundException) {}
+        }
+        // 2. vnd.youtube: is only handled by YouTube apps (incl. variants).
+        try {
+            val i = Intent(Intent.ACTION_VIEW, Uri.parse("vnd.youtube:$id"))
+            val h = pm.resolveActivity(i, 0)
+            if (h != null) { launch(i); return h.activityInfo?.packageName ?: "vnd.youtube" }
+        } catch (e: ActivityNotFoundException) {}
+        // 3. Any non-browser app that opens YouTube links.
+        val browsers = pm.queryIntentActivities(
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")), 0)
+            .map { it.activityInfo.packageName }.toSet()
+        val apps = pm.queryIntentActivities(Intent(Intent.ACTION_VIEW, watch), 0)
+            .map { it.activityInfo.packageName }.filter { it !in browsers }
+        apps.firstOrNull()?.let { pkg ->
+            try { launch(Intent(Intent.ACTION_VIEW, watch).setPackage(pkg)); return pkg }
+            catch (e: ActivityNotFoundException) {}
+        }
+        // 4. YouTube Music plays the same id.
+        if (installed(ytMusicPkg) &&
+            playVideo(ytMusicPkg, "https://music.youtube.com/watch?v=$id")) return ytMusicPkg
+        return null
+    }
+
+    /**
      * app: "" (auto) | youtube | youtube_music | spotify.
      * videoId: top YouTube result, looked up by the Dart side.
      */
@@ -251,10 +284,18 @@ class PhoneActions(private val activity: Activity, messenger: BinaryMessenger) {
                 return fail("YouTube Music didn't accept the request")
             }
         }
-        // YouTube (default): opening the exact video auto-plays it.
-        if (videoId != null && playVideo(ytPkg, "https://www.youtube.com/watch?v=$videoId"))
-            return ok("playing $q on YouTube")
+        // YouTube (default): opening the exact video in an app auto-plays it.
+        if (videoId != null) openYouTubeVideo(videoId)?.let { return ok("playing $q on YouTube ($it)") }
+        // Lookup failed: show the results in the YouTube app, not Chrome.
+        if (installed(ytPkg)) {
+            try {
+                launch(Intent(Intent.ACTION_SEARCH).setPackage(ytPkg).putExtra("query", query))
+                return ok("couldn't auto-play; opened YouTube search for $q — tell the user to tap a result")
+            } catch (e: ActivityNotFoundException) {}
+            if (playVideo(ytPkg, "https://www.youtube.com/results?search_query=${Uri.encode(query)}"))
+                return ok("couldn't auto-play; opened YouTube search for $q — tell the user to tap a result")
+        }
         openUrl("https://www.youtube.com/results?search_query=${Uri.encode(query)}")
-        return ok("couldn't find a video to auto-play; opened YouTube search results for $q — tell the user to tap one")
+        return ok("YouTube app not found; opened YouTube search results for $q in the browser")
     }
 }

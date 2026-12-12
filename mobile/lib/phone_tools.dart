@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -304,7 +306,8 @@ List<Tool> phoneTools(Settings s) => [
   Tool(
     'open_in_chrome',
     'Open a website in Chrome, or run a Google search in Chrome when '
-        'given words instead of a URL.',
+        'given words instead of a URL. Never use this to play music or '
+        'videos — use play_media for that.',
     {
       'type': 'object',
       'properties': {
@@ -424,91 +427,167 @@ List<Tool> phoneTools(Settings s) => [
   ),
   Tool(
     'play_media',
-    'Play a song, artist, album or video. Starts playback immediately.',
+    'Play music or a video — a song, artist, album, playlist or YouTube '
+        'video — in the phone\'s music/video app, starting playback '
+        'immediately. Use this whenever the user wants to play, listen to or '
+        'watch something (not open_in_chrome). The user\'s default app is '
+        '${_mediaAppLabel(s)}.',
     {
       'type': 'object',
       'properties': {
         'query': {
           'type': 'string',
-          'description': 'What to play, e.g. "Tum Hi Ho Arijit Singh"',
+          'description':
+              'Just what to play (song, artist, video title), '
+              'without the app name, e.g. "Tum Hi Ho Arijit Singh"',
+        },
+        'app': {
+          'type': 'string',
+          'enum': ['youtube', 'youtube_music', 'spotify'],
+          'description':
+              'Only when the user explicitly names an app for this '
+              'request; otherwise leave it out to use their default '
+              '(${_mediaAppLabel(s)}).',
         },
       },
       'required': ['query'],
     },
-    (a) async {
-      var q = '${a['query']}'.trim();
-      final app = mediaAppFor(s, PhoneContext.userText);
-      // "on Spotify" etc. is a routing hint, not part of the song name.
-      q = q
-          .replaceAll(
-            RegExp(
-              r'\b(on|in|using|with)\s+(spotify|youtube music|yt music|youtube)\b',
-              caseSensitive: false,
-            ),
-            '',
-          )
-          .trim();
-      log('play_media "$q" via $app');
-      final id = app == 'youtube' || app == 'youtube_music'
-          ? await youtubeTopVideo(q)
-          : null;
-      final r = await _act('playMedia', {
-        'query': q,
-        'app': app,
-        'videoId': id,
-      });
-      return '${r['message']}';
-    },
+    (a) async => playMediaAction(s, '${a['query']}', app: a['app'] as String?),
   ),
 ];
 
-/// First YouTube video for [query] (videos only — no channels/shorts shelves),
-/// so the app can open it directly and it auto-plays. Null if not found.
+/// play_media's work, shared with open_in_chrome's YouTube redirect.
+
+/// Looks up and plays [query] in [app] (or the Admin default).
+Future<String> playMediaAction(Settings s, String query, {String? app}) async {
+  final q = query.trim();
+  final target = resolveMediaApp(s, app);
+  log('play_media "$q" via $target${app == null ? ' (default)' : ' (asked)'}');
+  final id = target == 'youtube' || target == 'youtube_music'
+      ? await youtubeTopVideo(q)
+      : null;
+  // A model may call play_media twice for one request: don't relaunch it.
+  final key = '$target|${id ?? q.toLowerCase()}';
+  if (key == _lastPlayed &&
+      DateTime.now().difference(_lastPlayedAt) < const Duration(seconds: 15)) {
+    return 'already playing "$q" — nothing more to do';
+  }
+  final r = await _act('playMedia', {'query': q, 'app': target, 'videoId': id});
+  if (r['ok'] == true) {
+    _lastPlayed = key;
+    _lastPlayedAt = DateTime.now();
+  }
+  return '${r['message']}';
+}
+
+String _lastPlayed = '';
+DateTime _lastPlayedAt = DateTime(2000);
+
+/// First YouTube video for [query] (videos only), so the app can open it
+/// directly and it auto-plays. Null if not found.
+///
+/// Uses YouTube's own search API and stops reading at the first video id,
+/// which arrives within ~3 KB — fast on mobile data. Falls back to the
+/// results page (~1 MB) if the API call fails.
 Future<String?> youtubeTopVideo(String query) async {
-  try {
-    final uri = Uri.https('www.youtube.com', '/results', {
-      'search_query': query,
-      'sp': 'EgIQAQ==',
-      'hl': 'en',
-    });
-    final r = await http
-        .get(
-          uri,
-          headers: {
-            'User-Agent':
-                'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) '
-                'Chrome/131.0 Mobile Safari/537.36',
-            'Accept-Language': 'en',
-            'Cookie': 'CONSENT=YES+1',
+  final sw = Stopwatch()..start();
+  final api = await _firstVideoId(
+    query,
+    http.Request(
+        'POST',
+        Uri.parse(
+          'https://www.youtube.com/youtubei/v1/search?prettyPrint=false',
+        ),
+      )
+      ..headers['Content-Type'] = 'application/json'
+      ..body = jsonEncode({
+        'context': {
+          'client': {
+            'clientName': 'WEB',
+            'clientVersion': '2.20241201.00.00',
+            'hl': 'en',
+            'gl': 'IN',
           },
-        )
-        .timeout(const Duration(seconds: 6));
-    if (r.statusCode != 200) return null;
-    final m = RegExp(r'"videoId":"([A-Za-z0-9_-]{11})"').firstMatch(r.body);
-    log('YouTube lookup "$query" → ${m?.group(1)}');
-    return m?.group(1);
-  } catch (e) {
-    log('YouTube lookup failed: $e');
+        },
+        'query': query,
+        'params': 'EgIQAQ%3D%3D', // videos only
+      }),
+  );
+  if (api != null) {
+    log('YouTube lookup "$query" → $api (${sw.elapsedMilliseconds} ms)');
+    return api;
+  }
+  final page = await _firstVideoId(
+    query,
+    http.Request(
+        'GET',
+        Uri.https('www.youtube.com', '/results', {
+          'search_query': query,
+          'sp': 'EgIQAQ==',
+          'hl': 'en',
+          'gl': 'IN',
+        }),
+      )
+      ..headers.addAll({
+        // Desktop UA: a mobile one is redirected to m.youtube.com.
+        'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+            'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+        'Accept-Language': 'en',
+        'Cookie': 'CONSENT=YES+1; SOCS=CAI',
+      }),
+  );
+  log('YouTube lookup "$query" (page) → $page (${sw.elapsedMilliseconds} ms)');
+  return page;
+}
+
+Future<String?> _firstVideoId(String query, http.Request req) async {
+  final client = http.Client();
+  final what = req.method == 'POST' ? 'api' : 'page';
+  try {
+    final res = await client.send(req).timeout(const Duration(seconds: 8));
+    if (res.statusCode != 200) {
+      log('YouTube $what lookup "$query": HTTP ${res.statusCode}');
+      return null;
+    }
+    final re = RegExp(r'"videoId":"([A-Za-z0-9_-]{11})"');
+    final buf = StringBuffer();
+    var bytes = 0;
+    await for (final chunk
+        in res.stream
+            .timeout(const Duration(seconds: 12))
+            .transform(const Utf8Decoder(allowMalformed: true))) {
+      bytes += chunk.length;
+      buf.write(chunk);
+      final m = re.firstMatch(buf.toString());
+      if (m != null) return m.group(1);
+      if (bytes > 3 << 20) break;
+    }
+    log('YouTube $what lookup "$query": no video in ${bytes ~/ 1024} KB');
     return null;
+  } catch (e) {
+    log('YouTube $what lookup "$query" failed: $e');
+    return null;
+  } finally {
+    client.close();
   }
 }
 
-/// What the user actually said this turn (set by the agent). Tools use it to
-/// honour explicit choices like "on Spotify" without trusting the model.
-class PhoneContext {
-  static String userText = '';
-}
-
-/// App for play_media: an app named in the request wins, else Admin's choice.
+/// Android target for play_media: the app the model asked for (because the
+/// user named it), else the default chosen in Admin.
 /// Returns youtube | youtube_music | spotify | pkg:`<android package>`.
-String mediaAppFor(Settings s, String said) {
-  final t = said.toLowerCase();
-  if (t.contains('spotify')) return 'spotify';
-  if (RegExp(r'\b(youtube|yt) music\b').hasMatch(t)) return 'youtube_music';
-  if (t.contains('youtube')) return 'youtube';
+String resolveMediaApp(Settings s, String? requested) {
+  if (requested != null && requested.isNotEmpty) return requested;
   if (s.mediaApp == 'custom') {
     final p = s.mediaAppPackage.trim();
     return p.isEmpty ? 'youtube' : 'pkg:$p';
   }
   return s.mediaApp;
 }
+
+String _mediaAppLabel(Settings s) => switch (s.mediaApp) {
+  'youtube_music' => 'YouTube Music',
+  'spotify' => 'Spotify',
+  'custom' => s.mediaAppPackage.isEmpty ? 'YouTube' : s.mediaAppPackage,
+  _ => 'YouTube',
+};

@@ -89,7 +89,6 @@ class JarvisAgent {
     onToolResult,
   }) async {
     _cancelled = false;
-    PhoneContext.userText = userText;
     final tools = settings.maxToolRounds == 0
         ? <Tool>[]
         : activeTools(settings);
