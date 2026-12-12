@@ -132,6 +132,9 @@ class Settings {
   int webSearchResults = 3;
   bool toolPhone = true; // calls, SMS, WhatsApp, apps, Chrome, Maps, alarms…
   bool confirmActions = true; // calls & SMS wait for the user's "yes"
+  String mediaApp = 'youtube'; // youtube | youtube_music | spotify | custom
+  String mediaAppPackage =
+      ''; // custom: Android package, e.g. com.jio.media.jiobeatsmusic
   String searchProvider = 'ddg'; // ddg | brave | tavily (keys in `keys`)
 
   // Voice
@@ -182,6 +185,8 @@ class Settings {
     'searchProvider': searchProvider,
     'toolPhone': toolPhone,
     'confirmActions': confirmActions,
+    'mediaApp': mediaApp,
+    'mediaAppPackage': mediaAppPackage,
     'ttsLengthScale': ttsLengthScale,
     'ttsNoiseScale': ttsNoiseScale,
     'ttsNoiseW': ttsNoiseW,
@@ -242,6 +247,8 @@ class Settings {
     searchProvider = v('searchProvider', searchProvider);
     toolPhone = v('toolPhone', toolPhone);
     confirmActions = v('confirmActions', confirmActions);
+    mediaApp = v('mediaApp', mediaApp);
+    mediaAppPackage = v('mediaAppPackage', mediaAppPackage);
     ttsLengthScale = v('ttsLengthScale', ttsLengthScale);
     ttsNoiseScale = v('ttsNoiseScale', ttsNoiseScale);
     ttsNoiseW = v('ttsNoiseW', ttsNoiseW);

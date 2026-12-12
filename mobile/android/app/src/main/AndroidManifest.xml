@@ -52,6 +52,10 @@
 
          In particular, this is used by the Flutter engine in io.flutter.plugin.text.ProcessTextPlugin. -->
     <queries>
+        <!-- Any music app that supports "play from search" (Admin → Play media with → other app) -->
+        <intent>
+            <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+        </intent>
         <!-- open_app: list launchable apps -->
         <intent>
             <action android:name="android.intent.action.MAIN" />

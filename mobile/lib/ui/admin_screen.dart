@@ -6,6 +6,7 @@ import 'dart:convert';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../agent.dart';
@@ -502,6 +503,56 @@ class _AdminScreenState extends State<AdminScreen> {
                 value: s.confirmActions,
                 onChanged: (v) => _set(() => s.confirmActions = v),
               ),
+            if (s.toolPhone)
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 6,
+                ),
+                child: DropdownButtonFormField<String>(
+                  key: ValueKey('media-${s.mediaApp}'),
+                  initialValue: s.mediaApp,
+                  decoration: const InputDecoration(
+                    labelText: 'Play media with',
+                    helperText: 'Saying "on Spotify" / "on YouTube Music" / "on YouTube" overrides this',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: const [
+                    DropdownMenuItem(
+                      value: 'youtube',
+                      child: Text('YouTube (plays the top video)'),
+                    ),
+                    DropdownMenuItem(
+                      value: 'youtube_music',
+                      child: Text('YouTube Music'),
+                    ),
+                    DropdownMenuItem(value: 'spotify', child: Text('Spotify')),
+                    DropdownMenuItem(
+                      value: 'custom',
+                      child: Text('Other app (package name)'),
+                    ),
+                  ],
+                  onChanged: (v) =>
+                      v == null ? null : _set(() => s.mediaApp = v),
+                ),
+              ),
+            if (s.toolPhone && s.mediaApp == 'custom')
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 6,
+                ),
+                child: TextFormField(
+                  initialValue: s.mediaAppPackage,
+                  onChanged: (v) => _set(() => s.mediaAppPackage = v.trim()),
+                  decoration: const InputDecoration(
+                    labelText: 'App package',
+                    hintText: 'e.g. com.jio.media.jiobeatsmusic, com.gaana',
+                    helperText: 'Must support Android "play from search" (most music apps do)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
             _intSlider(
               'Web results',
               s.webSearchResults,
@@ -839,6 +890,20 @@ class _AdminScreenState extends State<AdminScreen> {
                   });
                   _toast('Defaults restored');
                 }
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.hearing),
+              title: const Text('Test barge-in recognition'),
+              subtitle: const Text(
+                'Feeds Android/data/…/files/sttfed.wav to the recogniser like a barge-in',
+              ),
+              onTap: () async {
+                final dir = await getExternalStorageDirectory();
+                final r = await widget.voice.testFedRecognition(
+                  '${dir?.path}/sttfed.wav',
+                );
+                _toast(r);
               },
             ),
             ListTile(

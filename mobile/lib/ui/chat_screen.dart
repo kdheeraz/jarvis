@@ -32,9 +32,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   final _input = TextEditingController();
   final _scroll = ScrollController();
 
+  DateTime? _pttPressedAt;
+
   @override
   void initState() {
     super.initState();
+    widget.voice.onEngineFallback = (m) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+      }
+    };
     WidgetsBinding.instance.addObserver(this);
     widget.convo.addListener(_onChange);
     if (widget.store.s.apiKey.isEmpty && widget.store.s.needsKey) {
@@ -211,6 +218,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             voice: widget.voice,
             onTap: _toggleVoice,
             onPttDown: () async {
+              _pttPressedAt = DateTime.now();
               final ok = await widget.voice.pttDown();
               if (!ok && context.mounted) {
                 ScaffoldMessenger.of(context).showSnackBar(
@@ -222,7 +230,25 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 );
               }
             },
-            onPttUp: widget.voice.pttUp,
+            onPttUp: () {
+              final held = _pttPressedAt == null
+                  ? 1000
+                  : DateTime.now().difference(_pttPressedAt!).inMilliseconds;
+              widget.voice.pttUp();
+              if (held < 350 && context.mounted) {
+                ScaffoldMessenger.of(context)
+                  ..hideCurrentSnackBar()
+                  ..showSnackBar(
+                    const SnackBar(
+                      duration: Duration(seconds: 2),
+                      content: Text(
+                        'Push-to-talk: hold the orb while you speak, '
+                        'release to send.',
+                      ),
+                    ),
+                  );
+              }
+            },
           ),
           SafeArea(
             top: false,

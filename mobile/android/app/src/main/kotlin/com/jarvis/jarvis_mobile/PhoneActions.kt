@@ -230,19 +230,30 @@ class PhoneActions(private val activity: Activity, messenger: BinaryMessenger) {
      */
     private fun playMedia(query: String, app: String, videoId: String?): Map<String, Any?> {
         val q = "\"$query\""
-        if (app == "spotify" && installed(spotifyPkg) && playFromSearch(spotifyPkg, query))
-            return ok("playing $q on Spotify")
-        if (app == "youtube_music" && installed(ytMusicPkg)) {
-            if (videoId != null && playVideo(ytMusicPkg, "https://music.youtube.com/watch?v=$videoId"))
-                return ok("playing $q on YouTube Music")
-            if (playFromSearch(ytMusicPkg, query)) return ok("playing $q on YouTube Music")
+        // Any other music app (Admin → "Play media with" → package name).
+        if (app.startsWith("pkg:")) {
+            val pkg = app.removePrefix("pkg:")
+            if (!installed(pkg)) return fail("$pkg is not installed")
+            if (playFromSearch(pkg, query)) return ok("playing $q in $pkg")
+            return fail("$pkg doesn't support play-from-search; try YouTube or Spotify in Admin")
         }
+        when (app) {
+            "spotify" -> {
+                if (!installed(spotifyPkg)) return fail("Spotify is not installed")
+                if (playFromSearch(spotifyPkg, query)) return ok("playing $q on Spotify")
+                return fail("Spotify didn't accept the request")
+            }
+            "youtube_music" -> {
+                if (!installed(ytMusicPkg)) return fail("YouTube Music is not installed")
+                if (videoId != null && playVideo(ytMusicPkg, "https://music.youtube.com/watch?v=$videoId"))
+                    return ok("playing $q on YouTube Music")
+                if (playFromSearch(ytMusicPkg, query)) return ok("playing $q on YouTube Music")
+                return fail("YouTube Music didn't accept the request")
+            }
+        }
+        // YouTube (default): opening the exact video auto-plays it.
         if (videoId != null && playVideo(ytPkg, "https://www.youtube.com/watch?v=$videoId"))
             return ok("playing $q on YouTube")
-        if (installed(spotifyPkg) && playFromSearch(spotifyPkg, query))
-            return ok("playing $q on Spotify")
-        if (installed(ytMusicPkg) && playFromSearch(ytMusicPkg, query))
-            return ok("playing $q on YouTube Music")
         openUrl("https://www.youtube.com/results?search_query=${Uri.encode(query)}")
         return ok("couldn't find a video to auto-play; opened YouTube search results for $q — tell the user to tap one")
     }

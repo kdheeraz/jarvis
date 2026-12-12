@@ -28,39 +28,85 @@ class TtsWorker {
   final _pending = <int, Completer<Float32List>>{};
   int _nextId = 0;
   int sampleRate = 22050;
+  TtsParams? _params;
+  final _exit = ReceivePort();
+
+  bool _listening = false;
+  Completer<void>? _readyWaiter;
 
   Future<void> start(TtsParams p) async {
-    final ready = Completer<void>();
-    _rx.listen((msg) {
-      if (msg is SendPort) {
-        _send = msg;
-      } else if (msg is Map && msg['ready'] == true) {
-        sampleRate = msg['sampleRate'] as int;
-        if (!ready.isCompleted) ready.complete();
-      } else if (msg is Map && msg['error'] != null) {
-        final c = _pending.remove(msg['id']);
-        final e = Exception(msg['error']);
-        if (c != null) {
-          c.completeError(e);
-        } else if (!ready.isCompleted) {
-          ready.completeError(e);
-        }
-      } else if (msg is Map && msg['id'] != null) {
-        final data = (msg['samples'] as TransferableTypedData).materialize();
-        _pending.remove(msg['id'])?.complete(data.asFloat32List());
-      }
-    });
-    _iso = await Isolate.spawn(_main, [_rx.sendPort, p]);
+    _params = p;
+    if (!_listening) {
+      // Ports are single-subscription: listen once, reuse across restarts.
+      _listening = true;
+      _rx.listen(_onMessage);
+      // If the synthesis isolate dies, fail what it owed (so Jarvis never
+      // waits forever) and bring it back up.
+      _exit.listen((_) {
+        if (_iso == null) return; // deliberate stop()
+        log('TTS worker died — restarting');
+        _iso = null;
+        _send = null;
+        _failPending('tts worker died');
+        final params = _params;
+        if (params != null) unawaited(start(params).catchError((_) {}));
+      });
+    }
+    final ready = _readyWaiter = Completer<void>();
+    _iso = await Isolate.spawn(_main, [
+      _rx.sendPort,
+      p,
+    ], onExit: _exit.sendPort);
     await ready.future;
     log('TTS ready (${sampleRate}Hz)');
   }
 
-  Future<Float32List> synth(String text) {
+  void _onMessage(dynamic msg) {
+    final ready = _readyWaiter;
+    if (msg is SendPort) {
+      _send = msg;
+    } else if (msg is Map && msg['ready'] == true) {
+      sampleRate = msg['sampleRate'] as int;
+      if (ready != null && !ready.isCompleted) ready.complete();
+    } else if (msg is Map && msg['error'] != null) {
+      final c = _pending.remove(msg['id']);
+      final e = Exception(msg['error']);
+      if (c != null) {
+        c.completeError(e);
+      } else if (ready != null && !ready.isCompleted) {
+        ready.completeError(e);
+      }
+    } else if (msg is Map && msg['id'] != null) {
+      final data = (msg['samples'] as TransferableTypedData).materialize();
+      _pending.remove(msg['id'])?.complete(data.asFloat32List());
+    }
+  }
+
+  void _failPending(String why) {
+    for (final c in _pending.values) {
+      if (!c.isCompleted) c.completeError(StateError(why));
+    }
+    _pending.clear();
+  }
+
+  /// Never hangs: fails after [timeout] so the reply can carry on.
+  Future<Float32List> synth(
+    String text, {
+    Duration timeout = const Duration(seconds: 20),
+  }) {
+    final send = _send;
+    if (send == null) return Future.error(StateError('tts not ready'));
     final id = _nextId++;
     final c = Completer<Float32List>();
     _pending[id] = c;
-    _send!.send({'id': id, 'text': text});
-    return c.future;
+    send.send({'id': id, 'text': text});
+    return c.future.timeout(
+      timeout,
+      onTimeout: () {
+        _pending.remove(id);
+        throw TimeoutException('TTS took over ${timeout.inSeconds}s');
+      },
+    );
   }
 
   Future<void> reconfigure(TtsParams p) async {
@@ -69,12 +115,11 @@ class TtsWorker {
   }
 
   void stop() {
-    _iso?.kill(priority: Isolate.immediate);
-    _iso = null;
-    for (final c in _pending.values) {
-      c.completeError(StateError('tts stopped'));
-    }
-    _pending.clear();
+    final iso = _iso;
+    _iso = null; // marks the exit as deliberate
+    _send = null;
+    iso?.kill(priority: Isolate.immediate);
+    _failPending('tts stopped');
   }
 
   static void _main(List args) {

@@ -79,6 +79,20 @@ class AndroidStt(private val ctx: Context, messenger: BinaryMessenger) {
                     )
                     result.success(null)
                 }
+                "feedSupported" -> result.success(Build.VERSION.SDK_INT >= 33)
+                "startFed" -> {
+                    start(
+                        call.argument<String>("lang") ?: "",
+                        call.argument<Boolean>("preferOffline") ?: false,
+                        call.argument<Int>("silenceMs") ?: 1000,
+                        call.argument<Boolean>("muteBeep") ?: true,
+                        call.argument<Boolean>("onDevice") ?: false,
+                        fed = true,
+                    )
+                    result.success(null)
+                }
+                "feed" -> { feed(call.argument<ByteArray>("pcm")!!); result.success(null) }
+                "endAudio" -> { closeFeed(); result.success(null) }
                 "stop" -> { recognizer?.stopListening(); result.success(null) }
                 "cancel" -> { cancel(); result.success(null) }
                 "release" -> { main.post { unmuteNow() }; result.success(null) }
@@ -95,7 +109,33 @@ class AndroidStt(private val ctx: Context, messenger: BinaryMessenger) {
         main.post { sink?.success(m) }
     }
 
+    // ---- Android 13+: feed our own (echo-cancelled) mic audio, including the
+    // words said before the recogniser was started, via EXTRA_AUDIO_SOURCE.
+    private val feeder = java.util.concurrent.Executors.newSingleThreadExecutor()
+    @Volatile private var feedOut: java.io.OutputStream? = null
+    private var feedIn: android.os.ParcelFileDescriptor? = null
+
+    private fun feed(pcm: ByteArray) {
+        val out = feedOut ?: return
+        feeder.execute { runCatching { out.write(pcm) }.onFailure { closeFeed() } }
+    }
+
+    private fun closeFeed() {
+        // Capture both ends NOW: a new session may replace them before the
+        // feeder thread runs (closing the new pipe made the recogniser deaf).
+        val out = feedOut
+        val inp = feedIn
+        feedOut = null
+        feedIn = null
+        if (out == null && inp == null) return
+        feeder.execute {
+            runCatching { out?.close() }
+            runCatching { inp?.close() }
+        }
+    }
+
     private fun cancel() {
+        closeFeed()
         recognizer?.cancel()
         if (muteSession) unmuteSoon()
     }
@@ -123,6 +163,7 @@ class AndroidStt(private val ctx: Context, messenger: BinaryMessenger) {
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() = emit(mapOf("type" to "end"))
             override fun onError(error: Int) {
+                closeFeed()
                 if (muteSession) unmuteSoon()
                 // Offline language pack missing: ask Android to fetch it (one-time).
                 if (error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE && recognizerOnDevice &&
@@ -132,6 +173,7 @@ class AndroidStt(private val ctx: Context, messenger: BinaryMessenger) {
                 emit(mapOf("type" to "error", "code" to error))
             }
             override fun onResults(results: Bundle?) {
+                closeFeed()
                 if (muteSession) unmuteSoon()
                 val t = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
                 emit(mapOf("type" to "final", "text" to t))
@@ -146,7 +188,8 @@ class AndroidStt(private val ctx: Context, messenger: BinaryMessenger) {
         return r
     }
 
-    private fun start(lang: String, preferOffline: Boolean, silenceMs: Int, muteBeep: Boolean, onDevice: Boolean) {
+    private fun start(lang: String, preferOffline: Boolean, silenceMs: Int, muteBeep: Boolean, onDevice: Boolean,
+                      fed: Boolean = false) {
         main.post {
             muteSession = muteBeep
             if (muteBeep) muteBeeps()
@@ -160,6 +203,16 @@ class AndroidStt(private val ctx: Context, messenger: BinaryMessenger) {
                 // Honoured by Google's recogniser on many builds; ignored elsewhere.
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, silenceMs.toLong())
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, silenceMs.toLong())
+                if (fed && Build.VERSION.SDK_INT >= 33) {
+                    closeFeed()
+                    val pipe = android.os.ParcelFileDescriptor.createPipe()
+                    feedIn = pipe[0]
+                    feedOut = android.os.ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
+                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, pipe[0])
+                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, android.media.AudioFormat.ENCODING_PCM_16BIT)
+                    putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
+                }
             }
             try {
                 lastIntent = i

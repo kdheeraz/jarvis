@@ -424,8 +424,7 @@ List<Tool> phoneTools(Settings s) => [
   ),
   Tool(
     'play_media',
-    'Play a song, artist, album or video. Starts playback immediately '
-        '(YouTube by default).',
+    'Play a song, artist, album or video. Starts playback immediately.',
     {
       'type': 'object',
       'properties': {
@@ -433,18 +432,26 @@ List<Tool> phoneTools(Settings s) => [
           'type': 'string',
           'description': 'What to play, e.g. "Tum Hi Ho Arijit Singh"',
         },
-        'app': {
-          'type': 'string',
-          'enum': ['youtube', 'youtube_music', 'spotify'],
-          'description': 'Only if the user named an app',
-        },
       },
       'required': ['query'],
     },
     (a) async {
-      final q = '${a['query']}'.trim();
-      final app = '${a['app'] ?? ''}';
-      final id = app == 'spotify' ? null : await youtubeTopVideo(q);
+      var q = '${a['query']}'.trim();
+      final app = mediaAppFor(s, PhoneContext.userText);
+      // "on Spotify" etc. is a routing hint, not part of the song name.
+      q = q
+          .replaceAll(
+            RegExp(
+              r'\b(on|in|using|with)\s+(spotify|youtube music|yt music|youtube)\b',
+              caseSensitive: false,
+            ),
+            '',
+          )
+          .trim();
+      log('play_media "$q" via $app');
+      final id = app == 'youtube' || app == 'youtube_music'
+          ? await youtubeTopVideo(q)
+          : null;
       final r = await _act('playMedia', {
         'query': q,
         'app': app,
@@ -484,4 +491,24 @@ Future<String?> youtubeTopVideo(String query) async {
     log('YouTube lookup failed: $e');
     return null;
   }
+}
+
+/// What the user actually said this turn (set by the agent). Tools use it to
+/// honour explicit choices like "on Spotify" without trusting the model.
+class PhoneContext {
+  static String userText = '';
+}
+
+/// App for play_media: an app named in the request wins, else Admin's choice.
+/// Returns youtube | youtube_music | spotify | pkg:`<android package>`.
+String mediaAppFor(Settings s, String said) {
+  final t = said.toLowerCase();
+  if (t.contains('spotify')) return 'spotify';
+  if (RegExp(r'\b(youtube|yt) music\b').hasMatch(t)) return 'youtube_music';
+  if (t.contains('youtube')) return 'youtube';
+  if (s.mediaApp == 'custom') {
+    final p = s.mediaAppPackage.trim();
+    return p.isEmpty ? 'youtube' : 'pkg:$p';
+  }
+  return s.mediaApp;
 }

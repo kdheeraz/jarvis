@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -70,6 +72,21 @@ class AndroidSpeech {
 
   /// Restore any streams muted to hide the recogniser beep.
   Future<void> release() => _ch.invokeMethod('release');
+
+  bool? _feedSupported;
+
+  /// Android 13+: the recogniser can take our own mic audio (EXTRA_AUDIO_SOURCE).
+  Future<bool> feedSupported() async => _feedSupported ??=
+      (await _ch.invokeMethod<bool>('feedSupported')) ?? false;
+  Future<void> startFed(Settings s) => _ch.invokeMethod('startFed', {
+    'lang': s.sttLanguage,
+    'preferOffline': s.sttPreferOffline,
+    'silenceMs': (s.vadMinSilence * 1000).round(),
+    'muteBeep': false, // our mic stays on — nothing to beep
+    'onDevice': s.sttOnDevice,
+  });
+  Future<void> feed(Uint8List pcm) => _ch.invokeMethod('feed', {'pcm': pcm});
+  Future<void> endAudio() => _ch.invokeMethod('endAudio');
   Future<void> cancel() => _ch.invokeMethod('cancel');
   Future<void> stop() => _ch.invokeMethod('stop');
 }
@@ -102,6 +119,72 @@ const _sttErrors = {
 class VoiceEngine {
   VoiceEngine(this.settings);
   Settings settings;
+  bool _recognizerWorked = false; // on-device recogniser produced a result
+  // Barge-in without losing words (Android 13+): our echo-cancelled mic keeps
+  // the last ~1.5 s, and on barge-in that audio + the live mic stream are fed
+  // straight into the recogniser instead of handing it the microphone.
+  final _preroll = <Uint8List>[];
+  int _prerollBytes = 0;
+  static const _prerollMax = 16000 * 2 * 3 ~/ 2; // 1.5 s of 16 kHz PCM16
+  bool _feedNext = false; // next recogniser session takes our audio
+  bool _feeding = false; // currently streaming mic audio into it
+  bool _feedBroken =
+      false; // recogniser rejected fed audio: use the mic handoff
+  bool _fedHeard = false; // fed session produced a partial/final
+  bool _fedSession = false; // current recogniser session runs on fed audio
+  String _fedText = ''; // latest live transcript of the fed session
+  Timer? _fedQuiet; // live text stopped changing → you finished talking
+  Timer? _fedDeadline; // stream closed but no final result → use live text
+
+  /// Fed sessions only end when the stream does, and some recognisers then
+  /// answer with nothing/an error. Close the stream once you pause, and if
+  /// no final result comes, send the live transcript you already saw.
+  void _armFedQuiet({bool first = false}) {
+    _fedQuiet?.cancel();
+    // Before the first live text, allow the recogniser time to warm up.
+    final ms = first ? 4000 : (settings.vadMinSilence * 1000).round() + 700;
+    _fedQuiet = Timer(Duration(milliseconds: ms), () => _endFed('pause'));
+  }
+
+  void _endFed(String why) {
+    if (!_fedSession) return;
+    _fedQuiet?.cancel();
+    if (_feeding) {
+      _feeding = false;
+      log('Barge-in stream closed ($why)');
+      _speech.endAudio();
+    }
+    _fedDeadline?.cancel();
+    _fedDeadline = Timer(const Duration(milliseconds: 2500), () {
+      if (!_fedSession || !_sttActive) return;
+      log('Recogniser gave no final result — using live text');
+      _speech.cancel();
+      _finishFed(_fedText);
+    });
+  }
+
+  /// Wraps up a fed session with [text] (the final, or the live transcript).
+  void _finishFed(String text) {
+    _fedSession = false;
+    _feeding = false;
+    _fedQuiet?.cancel();
+    _fedDeadline?.cancel();
+    _sttActive = false;
+    level.value = 0;
+    text = text.trim();
+    log('STT (android, barge-in): "$text"');
+    if (RegExp('[A-Za-z0-9\u0900-\u0DFF]').hasMatch(text)) {
+      partial.value = text;
+      state.value = VoiceState.thinking;
+      onUtterance?.call(text);
+      _armBargeInMic();
+    } else {
+      _restartAndroidSoon(150);
+    }
+  }
+
+  /// Shown to the user when STT switches engines on its own.
+  void Function(String message)? onEngineFallback;
 
   final state = ValueNotifier<VoiceState>(VoiceState.off);
   final level = ValueNotifier<double>(0); // mic level for the UI
@@ -146,6 +229,7 @@ class VoiceEngine {
   bool get ready => _ready;
 
   Future<void> init() async {
+    unawaited(_speech.feedSupported().catchError((_) => false));
     so.initBindings();
     _buildVad();
     if (_moonshine) _buildAsr();
@@ -229,14 +313,20 @@ class VoiceEngine {
       log('Microphone permission denied');
       return false;
     }
-    if (_android && !await _speech.available(onDevice: settings.sttOnDevice)) {
+    if (_android &&
+        settings.sttOnDevice &&
+        !await _speech.available(onDevice: true)) {
       log(
-        'Android ${settings.sttOnDevice ? 'on-device ' : ''}speech recognition '
-        'unavailable — falling back to Moonshine',
+        'No on-device recogniser — using Android\'s standard one (prefer offline)',
       );
-      settings.sttEngine = 'moonshine';
-      _asr ?? _buildAsr();
+      settings.sttOnDevice = false;
+      settings.sttPreferOffline = true;
     }
+    if (_android && !await _speech.available()) {
+      log('Android speech recognition unavailable on this phone');
+      return false;
+    }
+
     if (settings.sttEngine == 'groq' && (settings.keys['groq'] ?? '').isEmpty) {
       log('Groq Whisper selected but no Groq key — falling back to Android');
       settings.sttEngine = 'android';
@@ -281,6 +371,13 @@ class VoiceEngine {
     partial.value = '';
     state.value = VoiceState.listening;
     if (_android) {
+      if (settings.sttOnDevice && !await _speech.available(onDevice: true)) {
+        log(
+          'No on-device recogniser — using Android\'s standard one (prefer offline)',
+        );
+        settings.sttOnDevice = false;
+        settings.sttPreferOffline = true;
+      }
       await _stopAndroid();
       await _listenAndroid();
     } else {
@@ -354,6 +451,34 @@ class VoiceEngine {
     }
     _listenPending = true;
     try {
+      if (_feedNext && _micSub != null) {
+        _feedNext = false;
+        partial.value = '';
+        state.value = VoiceState.listening;
+        _sttActive = true;
+        _fedHeard = false;
+        _fedSession = true;
+        _fedText = '';
+        await _speech.startFed(settings);
+        // Words spoken before (and while) barge-in was detected.
+        final pre = Uint8List(_prerollBytes);
+        var off = 0;
+        for (final b in _preroll) {
+          pre.setAll(off, b);
+          off += b.length;
+        }
+        _preroll.clear();
+        _prerollBytes = 0;
+        _feeding = true;
+        _armFedQuiet(first: true);
+        await _speech.feed(pre);
+        log(
+          'Barge-in: feeding the recogniser our mic audio (with 1.5 s pre-roll)',
+        );
+        return;
+      }
+      _feedNext = false;
+      _feeding = false;
       await _stopMic(); // the recogniser needs the mic to itself
       if (!_voiceOn) return;
       partial.value = '';
@@ -366,6 +491,10 @@ class VoiceEngine {
   }
 
   Future<void> _stopAndroid() async {
+    _feeding = false;
+    _fedSession = false;
+    _fedQuiet?.cancel();
+    _fedDeadline?.cancel();
     if (_sttActive) {
       _sttActive = false;
       await _speech.cancel();
@@ -379,10 +508,23 @@ class VoiceEngine {
         // Google reports roughly -2..10 dB.
         level.value = (((e['db'] as num).toDouble() + 2) / 12).clamp(0.0, 1.0);
       case 'partial':
+        _recognizerWorked = true;
+        _fedHeard = true;
         partial.value = e['text'] as String;
+        if (_fedSession) {
+          _fedText = e['text'] as String;
+          if (_feeding) _armFedQuiet();
+        }
       case 'final':
+        if (_fedSession) {
+          final t = (e['text'] as String).trim();
+          _finishFed(t.isNotEmpty ? t : _fedText);
+          return;
+        }
+        _feeding = false;
         _sttActive = false;
         _sttErrorsInRow = 0;
+        _recognizerWorked = true;
         level.value = 0;
         final text = (e['text'] as String).trim();
         log('STT (android): "$text"');
@@ -397,6 +539,22 @@ class VoiceEngine {
           _restartAndroidSoon(150);
         }
       case 'error':
+        if (_fedSession && _fedText.trim().isNotEmpty) {
+          log('Recogniser error ${e['code']} after live text — using it');
+          _finishFed(_fedText);
+          return;
+        }
+        _fedSession = false;
+        _fedQuiet?.cancel();
+        _fedDeadline?.cancel();
+        if (_feeding && !_fedHeard && e['code'] != 6 && e['code'] != 7) {
+          _feedBroken = true;
+          log(
+            'Recogniser rejected fed audio (code ${e['code']}) — using mic handoff',
+          );
+        }
+        final wasFed = _feeding;
+        _feeding = false;
         _sttActive = false;
         level.value = 0;
         final code = e['code'] as int;
@@ -407,21 +565,39 @@ class VoiceEngine {
             'STT error $code (${_sttErrors[code] ?? '?'}) ${e['text'] ?? ''}',
           );
         }
-        if (_ptt) {
+        final noOfflinePack = code == 12 || code == 13 || code == 14;
+        if (settings.sttOnDevice &&
+            !quiet &&
+            code != 9 &&
+            !wasFed &&
+            (noOfflinePack || !_recognizerWorked)) {
+          // Strict on-device recogniser missing / no pack for this language:
+          // use Android's regular recogniser (preferring its offline model)
+          // and redo this press / listening session with it.
+          log(
+            'On-device recogniser failed (code $code) — using Android\'s '
+            'standard recogniser (prefer offline)',
+          );
+          settings.sttOnDevice = false;
+          settings.sttPreferOffline = true;
+          if (_ptt) {
+            if (_pttHolding) {
+              _sttActive = false;
+              _listenAndroid();
+            } else {
+              _pttIdle();
+            }
+          } else {
+            stopListening().then((_) => startListening());
+          }
+          onEngineFallback?.call(
+            'Switched to Android\'s standard speech recogniser. For offline use, '
+            'install your language in Google → Offline speech recognition.',
+          );
+        } else if (_ptt) {
           _pttIdle(); // one shot: no automatic restart in push-to-talk
         } else if (code == 9) {
           stopListening();
-        } else if (settings.sttOnDevice &&
-            (code == 12 || code == 13 || code == 14)) {
-          // No offline speech pack for this language: stay offline with Moonshine.
-          log(
-            'On-device recogniser has no model for this language — using Moonshine'
-            '${code == 13 ? ' (Android is downloading the pack; try again later)' : ''}',
-          );
-          stopListening();
-          settings.sttEngine = 'moonshine';
-          _asr ?? _buildAsr();
-          startListening();
         } else if (_sttErrorsInRow >= 6) {
           log('Too many recogniser errors — voice stopped');
           stopListening();
@@ -491,6 +667,17 @@ class VoiceEngine {
   }
 
   void _onMic(Uint8List bytes) {
+    if (_android && !_ptt) {
+      if (_feeding) {
+        _speech.feed(bytes);
+      } else {
+        _preroll.add(bytes);
+        _prerollBytes += bytes.length;
+        while (_prerollBytes > _prerollMax && _preroll.length > 1) {
+          _prerollBytes -= _preroll.removeAt(0).length;
+        }
+      }
+    }
     final bd = ByteData.sublistView(bytes);
     var peak = 0.0;
     for (var i = 0; i + 1 < bytes.length; i += 2) {
@@ -525,6 +712,10 @@ class VoiceEngine {
         if (_speechMs >= settings.bargeInMs) {
           log('Barge-in while ${state.value.name} (${_speechMs}ms of speech)');
           _speechMs = 0;
+          // Android 13+: keep our mic and stream what was said into the
+          // recogniser, so the words that triggered barge-in aren't lost.
+          _feedNext =
+              _android && !_feedBroken && (_speech._feedSupported ?? false);
           onBargeIn?.call();
           interrupt();
         }
@@ -534,6 +725,11 @@ class VoiceEngine {
     while (!_vad!.isEmpty()) {
       final seg = _vad!.front();
       _vad!.pop();
+      if (_feeding) {
+        // You stopped talking: end the stream so the recogniser answers now.
+        _endFed('end of speech');
+        continue;
+      }
       // Android mode only uses this mic for barge-in; a segment that ended
       // while Jarvis was busy without triggering barge-in is echo/noise.
       if (_android || busy) continue;
@@ -671,6 +867,48 @@ class VoiceEngine {
     _drainTimer?.cancel();
     player.flush();
     _backToListening();
+  }
+
+  /// Diagnostic: run a 16 kHz mono PCM16 WAV through exactly the path
+  /// barge-in uses (1.5 s pre-roll chunk, then live 40 ms chunks).
+  Future<String> testFedRecognition(String wavPath) async {
+    if (!await _speech.feedSupported()) {
+      return 'feeding audio needs Android 13+';
+    }
+    final f = File(wavPath);
+    if (!f.existsSync()) return 'no test file at $wavPath';
+    final pcm = (await f.readAsBytes()).sublist(44);
+    final done = Completer<String>();
+    final sub = _speech.events.listen((e) {
+      if (done.isCompleted) return;
+      if (e['type'] == 'partial') log('fed test partial: "${e['text']}"');
+      if (e['type'] == 'final') done.complete('heard: "${e['text']}"');
+      if (e['type'] == 'error') {
+        done.complete('error ${e['code']} (${_sttErrors[e['code']] ?? '?'})');
+      }
+    });
+    try {
+      await _speech.startFed(settings);
+      const pre = 48000;
+      await _speech.feed(
+        Uint8List.fromList(pcm.sublist(0, math.min(pre, pcm.length))),
+      );
+      for (var o = pre; o < pcm.length && !done.isCompleted; o += 1280) {
+        await _speech.feed(
+          Uint8List.fromList(pcm.sublist(o, math.min(o + 1280, pcm.length))),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+      await _speech.endAudio();
+      final r = await done.future.timeout(
+        const Duration(seconds: 15),
+        onTimeout: () => 'timeout: recogniser never answered',
+      );
+      log('Fed recognition test → $r');
+      return r;
+    } finally {
+      await sub.cancel();
+    }
   }
 
   Future<void> dispose() async {
