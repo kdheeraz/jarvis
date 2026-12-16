@@ -1,6 +1,7 @@
 package com.jarvis.jarvis_mobile
 
 import android.content.Context
+import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -9,6 +10,7 @@ import android.media.AudioTrack
 import android.os.Build
 import android.os.Bundle
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterActivityLaunchConfigs.BackgroundMode
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.LinkedBlockingQueue
@@ -40,6 +42,41 @@ class MainActivity : FlutterActivity() {
     private var llm: LocalLlm? = null
     private var llmInitError: String? = null
     private val am by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    private var assistChannel: MethodChannel? = null
+    /**
+     * Opened as the assistant before Dart asked: delivered on "pending".
+     * "overlay" = summoned over another app (show just the orb),
+     * "full" = summoned while Jarvis was already on screen.
+     */
+    @Volatile private var assistPending: String? = null
+    /** Not on screen since the last onStop (onNewIntent comes before onResume). */
+    private var wasStopped = true
+
+    // Transparent window: in orb mode the app behind stays visible.
+    override fun getBackgroundMode() = BackgroundMode.transparent
+
+    override fun onStop() {
+        super.onStop()
+        wasStopped = true
+    }
+
+    override fun onResume() {
+        super.onResume()
+        wasStopped = false
+    }
+
+    private fun isAssist(i: Intent?) =
+        i?.action == Intent.ACTION_ASSIST || i?.action == Intent.ACTION_VOICE_COMMAND
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (isAssist(intent)) {
+            val mode = if (wasStopped) "overlay" else "full"
+            assistPending = mode
+            assistChannel?.invokeMethod("assist", mode)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -59,6 +96,53 @@ class MainActivity : FlutterActivity() {
             llmInitError = t.toString()
             null
         }
+        if (isAssist(intent)) assistPending = "overlay"
+        assistChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "jarvis/assist").apply {
+            setMethodCallHandler { call, r ->
+                when (call.method) {
+                    "pending" -> {
+                        r.success(assistPending)
+                        assistPending = null
+                    }
+                    "peek" -> r.success(assistPending)
+                    // Orb done: go back to whatever app was underneath.
+                    "dismiss" -> r.success(moveTaskToBack(true))
+                    else -> r.notImplemented()
+                }
+            }
+        }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "jarvis/wake")
+            .setMethodCallHandler { call, r ->
+                when (call.method) {
+                    "startService" -> {
+                        try {
+                            startForegroundService(Intent(this, WakeService::class.java))
+                            r.success(true)
+                        } catch (t: Throwable) {
+                            r.error("service", t.toString(), null)
+                        }
+                    }
+                    "stopService" -> {
+                        stopService(Intent(this, WakeService::class.java))
+                        r.success(true)
+                    }
+                    "wake" -> {
+                        WakeService.wake(applicationContext)
+                        r.success(null)
+                    }
+                    "canOverlay" -> r.success(android.provider.Settings.canDrawOverlays(this))
+                    "requestOverlay" -> {
+                        startActivity(
+                            Intent(
+                                android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                android.net.Uri.parse("package:$packageName"),
+                            )
+                        )
+                        r.success(null)
+                    }
+                    else -> r.notImplemented()
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "jarvis/llm/boot")
             .setMethodCallHandler { _, r -> r.success(llmInitError) }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "jarvis/audio")
@@ -209,6 +293,9 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        // Detection runs in this activity's Dart engine: without it the
+        // "listening" notification would be a lie.
+        stopService(Intent(this, WakeService::class.java))
         stop()
         stt?.destroy()
         llm?.destroy()

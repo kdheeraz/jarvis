@@ -227,6 +227,25 @@ class VoiceEngine {
 
   bool _ready = false;
   bool get ready => _ready;
+  bool get suspended => _suspended;
+
+  /// Called before Jarvis grabs the mic (the wake word must let go first).
+  Future<void> Function()? beforeMic;
+
+  /// Short rising chime: "I heard you".
+  Future<void> chime() async {
+    final r = tts.sampleRate;
+    final n = (r * 0.18).round();
+    final pcm = Float32List(n);
+    for (var i = 0; i < n; i++) {
+      final t = i / r;
+      final f = t < 0.09 ? 880.0 : 1320.0;
+      final env = math.min(1.0, math.min(i, n - i) / (r * 0.01));
+      pcm[i] = 0.25 * env * math.sin(2 * math.pi * f * t);
+    }
+    await player.ensure(r);
+    await player.write(pcm);
+  }
 
   Future<void> init() async {
     unawaited(_speech.feedSupported().catchError((_) => false));
@@ -313,6 +332,7 @@ class VoiceEngine {
       log('Microphone permission denied');
       return false;
     }
+    await beforeMic?.call();
     if (_android &&
         settings.sttOnDevice &&
         !await _speech.available(onDevice: true)) {
@@ -356,12 +376,26 @@ class VoiceEngine {
 
   // ------------------------------------------------------------ push-to-talk
 
+  /// Opened as the phone's assistant: listen for one request right away.
+  /// Push-to-talk: one press-free utterance (Android's recogniser ends it on
+  /// silence). Hands-free: just turn voice on.
+  Future<bool> assistListen() async {
+    if (_ptt) {
+      if (!_android) return false; // other engines need the orb held
+      final ok = await pttDown();
+      _pttHolding = false; // no release coming: end on silence
+      return ok;
+    }
+    return startListening();
+  }
+
   /// Orb pressed: cut Jarvis off and start capturing.
   Future<bool> pttDown() async {
     if (!await _rec.hasPermission()) {
       log('Microphone permission denied');
       return false;
     }
+    await beforeMic?.call();
     // Mark the hold first: interrupt() → _backToListening() must not drop us
     // back to idle while the orb is down.
     _pttHolding = true;
@@ -429,6 +463,7 @@ class VoiceEngine {
     if (!_suspended) return;
     _suspended = false;
     if (!_voiceOn) return;
+    await beforeMic?.call();
     log('Voice input resumed');
     if (_ptt) return; // nothing to resume until the orb is pressed again
     final busy =

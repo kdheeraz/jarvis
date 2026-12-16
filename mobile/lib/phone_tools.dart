@@ -17,9 +17,40 @@ Future<Map> _act(String method, Map<String, dynamic> args) async {
   return r;
 }
 
-Future<bool> _perm(Permission p) async {
-  final st = await p.request();
-  return st.isGranted;
+/// Null when [p] is granted, else why not (for the model to tell the user).
+Future<String?> _permProblem(Permission p, String name) async {
+  try {
+    // Only ask when needed: the plugin throws if another request is still
+    // open, even for a permission that is already granted.
+    if (await p.status.isGranted) return null;
+    // A dismissed dialog may never answer, so don't wait for ever.
+    final st = await p.request().timeout(const Duration(seconds: 60));
+    if (st.isGranted) return null;
+    return '$name permission denied. The user can allow it in Android '
+        'Settings → Apps → Jarvis → Permissions.';
+  } catch (e) {
+    log('$name permission request failed: $e');
+    return '$name permission could not be requested. Ask the user to allow it '
+        'in Android Settings → Apps → Jarvis → Permissions.';
+  }
+}
+
+/// Contacts matching [query], or the reason the lookup itself failed.
+Future<({List<Map> list, String? problem})> _findContacts(String query) async {
+  final denied = await _permProblem(Permission.contacts, 'Contacts');
+  if (denied != null) return (list: const <Map>[], problem: denied);
+  final r = await _act('findContacts', {'query': query});
+  if (r['ok'] != true) {
+    return (
+      list: const <Map>[],
+      problem: 'Contact lookup failed: ${r['message']}',
+    );
+  }
+  final list = ((r['contacts'] as List?) ?? []).cast<Map>();
+  return (
+    list: list,
+    problem: list.isEmpty ? 'No contact matches "$query".' : null,
+  );
 }
 
 /// An action that changes something in the real world (call / SMS). The app —
@@ -138,14 +169,14 @@ Future<({String? number, String label, String? problem})> _resolve(
       problem: null,
     );
   }
-  if (!await _perm(Permission.contacts)) {
-    return (number: null, label: who, problem: 'Contacts permission denied.');
+  if (who.isEmpty) {
+    return (number: null, label: who, problem: 'No contact name was given.');
   }
-  final r = await _act('findContacts', {'query': who});
-  final list = ((r['contacts'] as List?) ?? []).cast<Map>();
-  if (list.isEmpty) {
-    return (number: null, label: who, problem: 'No contact matches "$who".');
+  final found = await _findContacts(who);
+  if (found.problem != null) {
+    return (number: null, label: who, problem: found.problem);
   }
+  final list = found.list;
   final names = list.map((c) => c['name']).toSet();
   // Prefer an exact (case-insensitive) name match when several people match.
   var pool = list;
@@ -204,7 +235,8 @@ List<Tool> phoneTools(Settings s) => [
     (a) async {
       final r = await _resolve('${a['who'] ?? ''}');
       if (r.problem != null) return r.problem!;
-      if (!await _perm(Permission.phone)) return 'Phone permission denied.';
+      final denied = await _permProblem(Permission.phone, 'Phone');
+      if (denied != null) return denied;
       return _confirmOrRun(
         s,
         PendingAction('Call ${r.label}', () async {
@@ -228,7 +260,8 @@ List<Tool> phoneTools(Settings s) => [
     (a) async {
       final r = await _resolve('${a['who'] ?? ''}');
       if (r.problem != null) return r.problem!;
-      if (!await _perm(Permission.sms)) return 'SMS permission denied.';
+      final denied = await _permProblem(Permission.sms, 'SMS');
+      if (denied != null) return denied;
       final text = '${a['message'] ?? ''}';
       return _confirmOrRun(
         s,
@@ -279,13 +312,11 @@ List<Tool> phoneTools(Settings s) => [
       'required': ['name'],
     },
     (a) async {
-      if (!await _perm(Permission.contacts)) {
-        return 'Contacts permission denied.';
-      }
-      final r = await _act('findContacts', {'query': '${a['name']}'});
-      final list = ((r['contacts'] as List?) ?? []).cast<Map>();
-      if (list.isEmpty) return 'No contact matches "${a['name']}".';
-      return list
+      final name = '${a['name'] ?? ''}'.trim();
+      if (name.isEmpty) return 'No contact name was given.';
+      final found = await _findContacts(name);
+      if (found.problem != null) return found.problem!;
+      return found.list
           .map((c) => '${c['name']} — ${c['label']}: ${c['number']}')
           .join('\n');
     },
@@ -356,7 +387,9 @@ List<Tool> phoneTools(Settings s) => [
   ),
   Tool(
     'set_alarm',
-    'Set an alarm at a time (24-hour clock).',
+    'Set an alarm at a time (24-hour clock). It rings at the next time that '
+        'clock time comes round, so "tomorrow morning" needs no date — just '
+        'the hour and minute.',
     {
       'type': 'object',
       'properties': {
@@ -427,7 +460,7 @@ List<Tool> phoneTools(Settings s) => [
   ),
   Tool(
     'play_media',
-    'Play music or a video — a song, artist, album, playlist or YouTube '
+    'Play (or replay) music or a video — a song, artist, album, playlist or YouTube '
         'video — in the phone\'s music/video app, starting playback '
         'immediately. Use this whenever the user wants to play, listen to or '
         'watch something (not open_in_chrome). The user\'s default app is '
@@ -466,22 +499,9 @@ Future<String> playMediaAction(Settings s, String query, {String? app}) async {
   final id = target == 'youtube' || target == 'youtube_music'
       ? await youtubeTopVideo(q)
       : null;
-  // A model may call play_media twice for one request: don't relaunch it.
-  final key = '$target|${id ?? q.toLowerCase()}';
-  if (key == _lastPlayed &&
-      DateTime.now().difference(_lastPlayedAt) < const Duration(seconds: 15)) {
-    return 'already playing "$q" — nothing more to do';
-  }
   final r = await _act('playMedia', {'query': q, 'app': target, 'videoId': id});
-  if (r['ok'] == true) {
-    _lastPlayed = key;
-    _lastPlayedAt = DateTime.now();
-  }
   return '${r['message']}';
 }
-
-String _lastPlayed = '';
-DateTime _lastPlayedAt = DateTime(2000);
 
 /// First YouTube video for [query] (videos only), so the app can open it
 /// directly and it auto-plays. Null if not found.

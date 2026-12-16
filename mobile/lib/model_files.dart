@@ -8,7 +8,7 @@ import 'log.dart';
 /// sherpa-onnx needs real file paths, so bundled models are copied out of the
 /// APK into app storage on first launch (and again when [_version] changes).
 class ModelFiles {
-  static const _version = 'jarvis-medium+moonshine-tiny+silero-1';
+  static const _version = 'jarvis-medium+moonshine-tiny+silero+kws-2';
   static const _prefix = 'assets/models/';
 
   static late String root;
@@ -16,6 +16,7 @@ class ModelFiles {
   static String get vad => '$root/vad/silero_vad.onnx';
   static String get sttDir => '$root/stt';
   static String get ttsDir => '$root/tts';
+  static String get kwsDir => '$root/kws';
 
   static Future<void> ensure({void Function(String)? onProgress}) async {
     final base = await getApplicationSupportDirectory();

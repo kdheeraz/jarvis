@@ -129,6 +129,9 @@ class Settings {
   bool toolCalculator = true;
   bool toolDatetime = true;
   bool toolWebSearch = true;
+  bool toolInfo = true; // wikipedia, weather, news
+  bool wakeWord = false; // "Hey Jarvis" (offline, always-on mic)
+  double wakeSensitivity = 0.5; // 0..1
   int webSearchResults = 3;
   bool toolPhone = true; // calls, SMS, WhatsApp, apps, Chrome, Maps, alarms…
   bool confirmActions = true; // calls & SMS wait for the user's "yes"
@@ -181,6 +184,9 @@ class Settings {
     'toolCalculator': toolCalculator,
     'toolDatetime': toolDatetime,
     'toolWebSearch': toolWebSearch,
+    'toolInfo': toolInfo,
+    'wakeWord': wakeWord,
+    'wakeSensitivity': wakeSensitivity,
     'webSearchResults': webSearchResults,
     'searchProvider': searchProvider,
     'toolPhone': toolPhone,
@@ -243,6 +249,9 @@ class Settings {
     toolCalculator = v('toolCalculator', toolCalculator);
     toolDatetime = v('toolDatetime', toolDatetime);
     toolWebSearch = v('toolWebSearch', toolWebSearch);
+    toolInfo = v('toolInfo', toolInfo);
+    wakeWord = v('wakeWord', wakeWord);
+    wakeSensitivity = v('wakeSensitivity', wakeSensitivity);
     webSearchResults = v('webSearchResults', webSearchResults);
     searchProvider = v('searchProvider', searchProvider);
     toolPhone = v('toolPhone', toolPhone);

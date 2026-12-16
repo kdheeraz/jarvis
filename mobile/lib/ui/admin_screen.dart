@@ -18,6 +18,10 @@ import '../model_files.dart';
 import '../settings.dart';
 import '../voice.dart';
 
+import 'package:permission_handler/permission_handler.dart';
+
+import '../wake_word.dart';
+
 /// Admin: keys, model, prompt, tools, voice tuning, and maintenance actions.
 /// Edits a copy of the settings; nothing applies until "Save".
 class AdminScreen extends StatefulWidget {
@@ -120,6 +124,7 @@ class _AdminScreenState extends State<AdminScreen> {
       widget.voice.settings = widget.store.s;
     }
     s.keepScreenOn ? WakelockPlus.enable() : WakelockPlus.disable();
+    WakeWord.current?.sync();
     setState(() => _dirty = false);
     _toast('Saved${voiceChanged ? ' — voice engine reloaded' : ''}');
   }
@@ -482,9 +487,17 @@ class _AdminScreenState extends State<AdminScreen> {
               onChanged: (v) => _set(() => s.toolDatetime = v),
             ),
             SwitchListTile(
-              title: const Text('web_search (DuckDuckGo)'),
+              title: const Text('web_search'),
               value: s.toolWebSearch,
               onChanged: (v) => _set(() => s.toolWebSearch = v),
+            ),
+            SwitchListTile(
+              title: const Text('Wikipedia, weather, news'),
+              subtitle: const Text(
+                'Free, no key: Wikipedia, Open-Meteo, Google News',
+              ),
+              value: s.toolInfo,
+              onChanged: (v) => _set(() => s.toolInfo = v),
             ),
             SwitchListTile(
               title: const Text('Phone actions'),
@@ -572,7 +585,7 @@ class _AdminScreenState extends State<AdminScreen> {
                 items: const [
                   DropdownMenuItem(
                     value: 'ddg',
-                    child: Text('DuckDuckGo (no key, may bot-check)'),
+                    child: Text('DuckDuckGo (free, no key, may bot-check)'),
                   ),
                   DropdownMenuItem(
                     value: 'brave',
@@ -635,6 +648,55 @@ class _AdminScreenState extends State<AdminScreen> {
               onTap: _testVoice,
             ),
             _section('Voice — listening'),
+            SwitchListTile(
+              title: const Text('Wake word: "Hey Jarvis"'),
+              subtitle: const Text(
+                'Offline. Listens while Jarvis is idle, also in the '
+                'background (shows a notification). Uses some battery.',
+              ),
+              value: s.wakeWord,
+              onChanged: (v) async {
+                if (v) {
+                  await Permission.microphone.request();
+                  await Permission.notification.request();
+                }
+                _set(() => s.wakeWord = v);
+              },
+            ),
+            if (s.wakeWord) ...[
+              _slider(
+                'Wake word sensitivity (higher = hears it more easily, '
+                'more false wakes)',
+                s.wakeSensitivity,
+                0,
+                1,
+                10,
+                (v) => s.wakeSensitivity = v,
+              ),
+              FutureBuilder<bool>(
+                future: WakeWord.canOpenFromBackground(),
+                builder: (_, snap) => ListTile(
+                  leading: Icon(
+                    snap.data == true ? Icons.check_circle : Icons.info_outline,
+                    color: snap.data == true ? Colors.greenAccent : null,
+                  ),
+                  title: const Text('Open Jarvis from the background'),
+                  subtitle: Text(
+                    snap.data == true
+                        ? 'Allowed — "Hey Jarvis" opens Jarvis over other apps.'
+                        : 'Not allowed — from other apps you\'ll get a "tap to '
+                              'talk" notification instead. Tap to allow '
+                              '"Display over other apps".',
+                  ),
+                  onTap: snap.data == true
+                      ? null
+                      : () async {
+                          await WakeWord.requestOpenFromBackground();
+                          setState(() {});
+                        },
+                ),
+              ),
+            ],
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
               child: DropdownButtonFormField<String>(

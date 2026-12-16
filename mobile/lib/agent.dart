@@ -7,6 +7,7 @@ import 'local_llm.dart';
 import 'log.dart';
 import 'phone_tools.dart';
 import 'settings.dart';
+import 'info_tools.dart';
 import 'tools.dart';
 
 class ChatMessage {
@@ -31,7 +32,7 @@ class ChatMessage {
   };
   factory ChatMessage.fromJson(Map<String, dynamic> j) => ChatMessage(
     j['role'] as String,
-    j['content'] as String,
+    (j['content'] as String).replaceAll(_oldNote, ''),
     tools: ((j['tools'] as List?) ?? []).cast<String>(),
     calls: [
       for (final c in (j['calls'] as List? ?? const []))
@@ -39,6 +40,14 @@ class ChatMessage {
     ],
   );
 }
+
+/// A note an earlier build appended to tool-less replies in history; models
+/// copied it into their own replies, which got saved. Removed on load.
+final _oldNote = RegExp(
+  r'\s*\(?No tool was called for this (reply|action),? so no phone '
+  r'action happened\.?\)?',
+  caseSensitive: false,
+);
 
 class AgentCancelled implements Exception {}
 
@@ -94,11 +103,11 @@ class JarvisAgent {
         : activeTools(settings);
     final byName = {for (final t in tools) t.name: t};
 
-    var recent = _sanitize(
-      history.length > settings.historyMessages
-          ? history.sublist(history.length - settings.historyMessages)
-          : history,
-    );
+    final recent = history.length > settings.historyMessages
+        ? history.sublist(history.length - settings.historyMessages)
+        : history;
+    // Look up where the user is in the background (for later turns).
+    if (settings.toolInfo) unawaited(UserPlace.refresh());
     final system = _systemPrompt(tools);
     final messages = <Map<String, dynamic>>[
       {'role': 'system', 'content': system},
@@ -133,11 +142,6 @@ class JarvisAgent {
     // On-device: one stateful LiteRT-LM conversation per reply; tool results
     // are fed back into it instead of resending the whole message list.
     final localResults = <({String name, String result})>[];
-    var usedTool = false, retried = false;
-    // After a retry, the model's text is not shown/spoken (already said).
-    void out(String d) {
-      if (!retried) delta(d);
-    }
 
     if (_local) {
       final m = localModelById(settings.model);
@@ -174,48 +178,15 @@ class JarvisAgent {
                 userText,
                 tools,
                 localResults,
-                out,
+                delta,
               )
             : await _withRateLimitRetry(
                 () => _openai
-                    ? _streamOpenAI(messages, tools, out)
-                    : _streamOllama(messages, tools, out),
+                    ? _streamOpenAI(messages, tools, delta)
+                    : _streamOllama(messages, tools, delta),
               );
 
         if (res.calls.isEmpty) {
-          // Small models copy earlier replies ("Playing X on YouTube") without
-          // calling the tool, so nothing happens. Retry once with no history
-          // (where they call tools reliably); the retry's text stays silent
-          // because the claim was already spoken.
-          if (!usedTool &&
-              !retried &&
-              _hasActionTools(tools) &&
-              _claimsAction(full.toString()) &&
-              round < settings.maxToolRounds) {
-            retried = true;
-            log(
-              'Reply claims an action but no tool was called — retrying '
-              'without history',
-            );
-            recent = const [];
-            if (_local) {
-              unawaited(_localTurn!.end());
-              _localTurn = LocalLlm();
-              localResults.clear();
-            } else {
-              messages
-                ..clear()
-                ..add({'role': 'system', 'content': system})
-                ..add({'role': 'user', 'content': userText});
-            }
-            continue;
-          }
-          if (retried && !usedTool) {
-            log('Model still did not call a tool after the retry');
-            delta(
-              " Sorry — that didn't actually go through. Please ask again.",
-            );
-          }
           return finish();
         }
         if (lastRound) {
@@ -229,14 +200,20 @@ class JarvisAgent {
 
         if (!_local) messages.add(_assistantToolMsg(res.content, res.calls));
         localResults.clear();
-        usedTool = true;
         for (final call in res.calls) {
           onToolCall?.call(call.name, call.args);
           final t = byName[call.name];
           final sw = Stopwatch()..start();
-          final out = t == null
-              ? 'Unknown tool "${call.name}".'
-              : await t.run(call.args);
+          String out;
+          try {
+            out = t == null
+                ? 'Unknown tool "${call.name}".'
+                : await t.run(call.args);
+          } catch (e) {
+            // A broken tool must not kill the whole reply.
+            log('tool ${call.name} failed: $e');
+            out = 'Tool failed: $e';
+          }
           log(
             'tool ${call.name}(${jsonEncode(call.args)}) → ${out.length} chars in ${sw.elapsedMilliseconds}ms',
           );
@@ -339,15 +316,6 @@ class JarvisAgent {
   static bool _hasActionTools(List<Tool> tools) =>
       tools.any((t) => _actionTools.contains(t.name));
 
-  static final _claimRe = RegExp(
-    r"\b(playing|now playing|started|starting|opened|opening|launch(ed|ing)|"
-    r"calling|dialing|dialling|navigating|sent|sending|"
-    r"alarm (is |has been )?set|set (an |the |your )?alarm|"
-    r"timer (is |has been )?set|set (a |the |your )?timer|added (it |that )?to your calendar)\b",
-    caseSensitive: false,
-  );
-  static bool _claimsAction(String text) => _claimRe.hasMatch(text);
-
   /// Tool calls behind an assistant message (older history only has names).
   static List<Map<String, dynamic>> _callsOf(ChatMessage m) =>
       m.calls.isNotEmpty
@@ -356,22 +324,6 @@ class JarvisAgent {
           for (final n in m.tools)
             {'name': n, 'args': <String, dynamic>{}, 'result': 'done'},
         ];
-
-  /// Drop old replies that claimed an action with no tool behind them (and
-  /// the request they answered) — the model would copy them.
-  static List<ChatMessage> _sanitize(List<ChatMessage> h) {
-    final out = <ChatMessage>[];
-    for (final m in h) {
-      if (m.role == 'assistant' &&
-          _callsOf(m).isEmpty &&
-          _claimsAction(m.content)) {
-        if (out.isNotEmpty && out.last.role == 'user') out.removeLast();
-        continue;
-      }
-      out.add(m);
-    }
-    return out;
-  }
 
   /// History as API messages, each past tool call replayed as a real
   /// assistant tool_call + tool result before the reply text.
@@ -408,21 +360,38 @@ class JarvisAgent {
     return out;
   }
 
-  String _systemPrompt(List<Tool> tools) => _hasActionTools(tools)
+  String _systemPrompt(List<Tool> tools) =>
+      _basePrompt(tools) +
+      (settings.toolInfo && UserPlace.name != null
+          ? '\n\nUser\'s current location: ${UserPlace.name} (approximate, '
+                'from their network). When a request depends on where they '
+                'are and names no place, use this location — don\'t ask.'
+          : '');
+
+  String _basePrompt(List<Tool> tools) => _hasActionTools(tools)
       ? '${settings.systemPrompt}\n\nPhone actions (calls, messages, opening '
             'apps or sites, playing music, alarms, timers, navigation) happen ONLY '
             'when you call the matching tool in the current turn. Never say you '
             'did one without calling the tool now — even if you did the same '
-            'thing earlier in this conversation.'
+            'thing earlier in this conversation. A repeat ("play it again", '
+            '"call her again", the same song asked for twice) is a new action: '
+            'call the tool again, reusing the earlier arguments. Earlier '
+            'replies that had no tool call before them did not do anything.'
       : settings.systemPrompt;
 
   /// One spoken line from a raw tool result ("opened Spotify" → "Opened Spotify.").
   static String _summarise(String r) {
-    var line = r
-        .split('\n')
-        .firstWhere((l) => l.trim().isNotEmpty, orElse: () => r)
-        .trim();
-    if (line.length > 160) line = '${line.substring(0, 160)}…';
+    final lines = [
+      for (final l in r.split('\n'))
+        if (l.trim().isNotEmpty) l.trim(),
+    ];
+    var line = lines.isEmpty ? r.trim() : lines.first;
+    // A heading ("Top headlines:") means nothing alone: read the first items.
+    if (line.endsWith(':') && lines.length > 1) {
+      line =
+          '$line ${lines.skip(1).take(3).map((l) => l.replaceFirst(RegExp(r'^[-•*]\s*'), '')).join('; ')}';
+    }
+    if (line.length > 320) line = '${line.substring(0, 320)}…';
     line = line[0].toUpperCase() + line.substring(1);
     return RegExp(r'[.!?…]$').hasMatch(line) ? line : '$line.';
   }

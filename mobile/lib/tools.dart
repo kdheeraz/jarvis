@@ -6,6 +6,7 @@ import 'package:html/parser.dart' as html;
 import 'package:http/http.dart' as http;
 import 'package:math_expressions/math_expressions.dart';
 
+import 'info_tools.dart';
 import 'phone_tools.dart';
 import 'settings.dart';
 
@@ -31,6 +32,7 @@ List<Tool> activeTools(Settings s) => [
   if (s.toolCalculator) calculatorTool,
   if (s.toolDatetime) datetimeTool,
   if (s.toolWebSearch) webSearchTool(s),
+  if (s.toolInfo) ...infoTools(),
   if (s.toolPhone) ...phoneTools(s),
 ];
 
@@ -107,8 +109,8 @@ String _format(List<_Hit> hits) {
 
 Tool webSearchTool(Settings s) => Tool(
   'web_search',
-  'Search the web for current information, news, weather, and other '
-      'real-time data.',
+  'Search the web for current or specific information: prices, scores, '
+      'events, reviews, how-tos, anything recent or not on Wikipedia.',
   {
     'type': 'object',
     'properties': {
@@ -190,8 +192,10 @@ Future<List<_Hit>> _duckduckgo(String q, int n) async {
       .timeout(const Duration(seconds: 12));
   if (r.statusCode == 202 || r.body.contains('anomaly')) {
     throw Exception(
-      'DuckDuckGo is rate-limiting this network (bot check). '
-      'Set a Brave or Tavily key in Admin → Tools.',
+      'web search is unavailable right now (DuckDuckGo is rate-limiting '
+      'this network). Use the wikipedia tool for facts, news for current '
+      'events or weather for forecasts instead — or a free Brave/Tavily key '
+      'in Admin → Tools makes web_search reliable.',
     );
   }
   final doc = html.parse(r.body);

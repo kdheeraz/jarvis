@@ -1,17 +1,24 @@
+import 'dart:async';
+
 // One theme system: flutter_markdown_plus reads Theme from flutter/material,
 // so the app must use it too (material_ui's Theme is invisible to it — that
 // is what made replies render black).
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 
 import '../agent.dart';
 import '../conversation.dart';
+import '../log.dart';
 import '../main.dart' show jarvisCyan;
+import '../orb_mode.dart';
 import '../phone_tools.dart';
 import '../settings.dart';
 import '../voice.dart';
+import '../wake_word.dart';
 import 'admin_screen.dart';
+import 'orb_panel.dart';
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({
@@ -37,6 +44,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _orbFrom = widget.convo.messages.length;
     widget.voice.onEngineFallback = (m) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
@@ -44,6 +52,21 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     };
     WidgetsBinding.instance.addObserver(this);
     widget.convo.addListener(_onChange);
+    // Opened as the phone's digital assistant → start listening.
+    _assist.setMethodCallHandler((c) async {
+      if (c.method == 'assist') {
+        await _assist.invokeMethod<String>('pending'); // consume it
+        _onAssist(overlay: c.arguments == 'overlay');
+      }
+    });
+    _assist.invokeMethod<String>('pending').then((m) {
+      if (m != null) _onAssist(overlay: m == 'overlay');
+    });
+    // Heard while Jarvis is on screen: just listen, no orb.
+    WakeWord.current?.onWake = () => _onAssist(overlay: false);
+    widget.voice.state.addListener(_orbTick);
+    widget.voice.partial.addListener(_orbTick);
+    OrbMode.overlay.addListener(_onOrbMode);
     if (widget.store.s.apiKey.isEmpty && widget.store.s.needsKey) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _openAdmin());
     }
@@ -53,21 +76,28 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     widget.convo.removeListener(_onChange);
+    widget.voice.state.removeListener(_orbTick);
+    widget.voice.partial.removeListener(_orbTick);
+    OrbMode.overlay.removeListener(_onOrbMode);
+    _orbIdle?.cancel();
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState st) {
     if (st == AppLifecycleState.resumed) {
+      WakeWord.current?.setForeground(true);
       widget.voice.resumeInput();
     } else if (st == AppLifecycleState.paused ||
         st == AppLifecycleState.hidden) {
-      widget.voice.suspendInput();
+      WakeWord.current?.setForeground(false);
+      widget.voice.suspendInput().then((_) => WakeWord.current?.sync());
     }
   }
 
   void _onChange() {
     setState(() {});
+    _orbTick();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scroll.hasClients) {
         _scroll.animateTo(
@@ -90,6 +120,70 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       ),
     );
     setState(() {});
+  }
+
+  static const _assist = MethodChannel('jarvis/assist');
+
+  // ------------------------------------------------------------- orb mode
+
+  Timer? _orbIdle;
+  bool _orbStartedVoice = false;
+
+  void _onOrbMode() => setState(() {});
+
+  /// In orb mode, go away once nothing has happened for a few seconds
+  /// (no speech, no reply in progress), like a phone assistant.
+  void _orbTick() {
+    _orbIdle?.cancel();
+    if (!OrbMode.overlay.value) return;
+    final st = widget.voice.state.value;
+    if (st == VoiceState.thinking || st == VoiceState.speaking) return;
+    if (widget.convo.busy || Pending.action.value != null) return;
+    _orbIdle = Timer(const Duration(seconds: 7), _dismissOrb);
+  }
+
+  Future<void> _dismissOrb() async {
+    _orbIdle?.cancel();
+    if (!OrbMode.overlay.value) return;
+    if (_orbStartedVoice) {
+      _orbStartedVoice = false;
+      widget.convo.stop();
+      await widget.voice.stopListening();
+    }
+    log('Orb dismissed');
+    await OrbMode.dismiss();
+  }
+
+  Future<void> _onAssist({required bool overlay}) async {
+    if (overlay) {
+      // Start with a clean panel every time (orb mode may already be on: the
+      // boot screen sets it, or the user left with Home). Keep the exchange
+      // only if it's still in progress or waiting for a yes/no.
+      if (!widget.convo.busy && Pending.action.value == null) {
+        setState(() => _orbFrom = widget.convo.messages.length);
+      }
+      OrbMode.overlay.value = true;
+      _orbStartedVoice = widget.voice.state.value == VoiceState.off;
+    }
+    // The mic only works once we're in the foreground again.
+    for (
+      var i = 0;
+      i < 40 &&
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed;
+      i++
+    ) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    if (!mounted) return;
+    await widget.voice.resumeInput();
+    log('Opened as assistant${overlay ? ' (orb)' : ''} — listening');
+    final ok = await widget.voice.assistListen();
+    _orbTick();
+    if (!ok && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Couldn\'t start listening.')),
+      );
+    }
   }
 
   Future<void> _toggleVoice() async {
@@ -115,8 +209,134 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     widget.convo.send(t);
   }
 
+  Widget _voiceBar() => _VoiceBar(
+    voice: widget.voice,
+    onTap: _toggleVoice,
+    onPttDown: () async {
+      _pttPressedAt = DateTime.now();
+      final ok = await widget.voice.pttDown();
+      if (!ok && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Microphone permission is required for voice.'),
+          ),
+        );
+      }
+    },
+    onPttUp: () {
+      final held = _pttPressedAt == null
+          ? 1000
+          : DateTime.now().difference(_pttPressedAt!).inMilliseconds;
+      widget.voice.pttUp();
+      if (held < 350 && context.mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(
+              duration: Duration(seconds: 2),
+              content: Text(
+                'Push-to-talk: hold the orb while you speak, release to send.',
+              ),
+            ),
+          );
+      }
+    },
+  );
+
+  /// Just the orb and the latest exchange, over the app underneath.
+  Widget _orbView() {
+    final c = widget.convo;
+    // Only this orb session's exchange, not old chat history.
+    final now = c.messages.length > _orbFrom
+        ? c.messages.sublist(_orbFrom)
+        : const <ChatMessage>[];
+    final reply = now.lastWhereOrNull((m) => m.role == 'assistant');
+    final asked = now.lastWhereOrNull((m) => m.role == 'user');
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (_, _) => _dismissOrb(),
+      child: Scaffold(
+        backgroundColor: Colors.black38,
+        body: Stack(
+          children: [
+            Positioned.fill(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: _dismissOrb,
+              ),
+            ),
+            Align(
+              alignment: Alignment.bottomCenter,
+              child: OrbPanel(
+                onExpand: () => OrbMode.overlay.value = false,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (asked != null)
+                      Text(
+                        asked.content,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Colors.white60),
+                      ),
+                    if (reply != null) ...[
+                      const SizedBox(height: 6),
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxHeight: MediaQuery.of(context).size.height * 0.3,
+                        ),
+                        child: SingleChildScrollView(
+                          reverse: true,
+                          child: Text(
+                            reply.content,
+                            style: const TextStyle(fontSize: 16),
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (c.activeTool != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(
+                          'using ${c.activeTool}…',
+                          style: const TextStyle(
+                            color: jarvisCyan,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+                    if (Pending.action.value != null)
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          TextButton(
+                            onPressed: () => c.confirmPending(yes: false),
+                            child: const Text('Cancel'),
+                          ),
+                          FilledButton(
+                            onPressed: () => c.confirmPending(yes: true),
+                            child: const Text('Confirm'),
+                          ),
+                        ],
+                      ),
+                    _voiceBar(),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// First message of this orb session; older ones are saved history.
+  int _orbFrom = 0;
+
   @override
   Widget build(BuildContext context) {
+    if (OrbMode.overlay.value) return _orbView();
     final c = widget.convo;
     return Scaffold(
       appBar: AppBar(
@@ -214,42 +434,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     ),
                   ),
           ),
-          _VoiceBar(
-            voice: widget.voice,
-            onTap: _toggleVoice,
-            onPttDown: () async {
-              _pttPressedAt = DateTime.now();
-              final ok = await widget.voice.pttDown();
-              if (!ok && context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text(
-                      'Microphone permission is required for voice.',
-                    ),
-                  ),
-                );
-              }
-            },
-            onPttUp: () {
-              final held = _pttPressedAt == null
-                  ? 1000
-                  : DateTime.now().difference(_pttPressedAt!).inMilliseconds;
-              widget.voice.pttUp();
-              if (held < 350 && context.mounted) {
-                ScaffoldMessenger.of(context)
-                  ..hideCurrentSnackBar()
-                  ..showSnackBar(
-                    const SnackBar(
-                      duration: Duration(seconds: 2),
-                      content: Text(
-                        'Push-to-talk: hold the orb while you speak, '
-                        'release to send.',
-                      ),
-                    ),
-                  );
-              }
-            },
-          ),
+          _voiceBar(),
           SafeArea(
             top: false,
             child: Padding(
@@ -488,5 +673,14 @@ class _VoiceBar extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+extension<T> on List<T> {
+  T? lastWhereOrNull(bool Function(T) f) {
+    for (var i = length - 1; i >= 0; i--) {
+      if (f(this[i])) return this[i];
+    }
+    return null;
   }
 }

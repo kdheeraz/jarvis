@@ -1,8 +1,13 @@
+import 'dart:async';
+
 // One theme system: flutter_markdown_plus reads Theme from flutter/material,
 // so the app must use it too (material_ui's Theme is invisible to it — that
 // is what made replies render black).
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+
+import 'info_tools.dart';
+
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'conversation.dart';
@@ -11,7 +16,10 @@ import 'log.dart';
 import 'model_files.dart';
 import 'settings.dart';
 import 'ui/chat_screen.dart';
+import 'orb_mode.dart';
+import 'ui/orb_panel.dart';
 import 'voice.dart';
+import 'wake_word.dart';
 
 const jarvisCyan = Color(0xFF29D3FF);
 
@@ -57,6 +65,10 @@ class _BootScreenState extends State<BootScreen> {
   @override
   void initState() {
     super.initState();
+    // Cold start as the assistant over another app: show only the orb.
+    OrbMode.peek().then((m) {
+      if (m == 'overlay') OrbMode.overlay.value = true;
+    });
     _boot();
   }
 
@@ -65,6 +77,7 @@ class _BootScreenState extends State<BootScreen> {
       final store = SettingsStore();
       await store.load();
       if (store.s.keepScreenOn) WakelockPlus.enable();
+      if (store.s.toolInfo) unawaited(UserPlace.refresh());
       await ModelFiles.ensure(
         onProgress: (p) => mounted ? setState(() => _status = p) : null,
       );
@@ -73,6 +86,7 @@ class _BootScreenState extends State<BootScreen> {
       final voice = VoiceEngine(store.s);
       await voice.init();
       log('Voice engine ready in ${sw.elapsedMilliseconds}ms');
+      WakeWord(voice).attach();
       final llmErr = await localLlmBootError();
       if (llmErr != null) log('On-device LLM unavailable: $llmErr');
       final convo = Conversation(store, voice);
@@ -91,6 +105,37 @@ class _BootScreenState extends State<BootScreen> {
 
   @override
   Widget build(BuildContext context) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: OrbMode.overlay,
+      builder: (_, orb, _) => orb ? _orbBoot() : _fullBoot(),
+    );
+  }
+
+  Widget _orbBoot() => Scaffold(
+    backgroundColor: Colors.black26,
+    body: Align(
+      alignment: Alignment.bottomCenter,
+      child: OrbPanel(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(
+              width: 56,
+              height: 56,
+              child: CircularProgressIndicator(color: jarvisCyan),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              _error == null ? 'Waking up Jarvis…' : 'Startup failed: $_error',
+              style: const TextStyle(color: Colors.white70),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+
+  Widget _fullBoot() {
     return Scaffold(
       body: Center(
         child: Padding(
