@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 
 import 'local_llm.dart';
 import 'log.dart';
+import 'memory.dart';
 import 'phone_tools.dart';
 import 'settings.dart';
 import 'info_tools.dart';
@@ -16,6 +17,7 @@ class ChatMessage {
     this.content, {
     this.tools = const [],
     List<Map<String, dynamic>>? calls,
+    this.private = false,
   }) : calls = calls ?? [];
   final String role; // user | assistant
   String content;
@@ -24,11 +26,16 @@ class ChatMessage {
   /// so it sees that actions happen through tools, not by saying so.
   final List<Map<String, dynamic>> calls;
 
+  /// Holds other people's messages or calendar details: kept from cloud models
+  /// unless the user allowed it.
+  bool private;
+
   Map<String, dynamic> toJson() => {
     'role': role,
     'content': content,
     'tools': tools,
     'calls': calls,
+    if (private) 'private': true,
   };
   factory ChatMessage.fromJson(Map<String, dynamic> j) => ChatMessage(
     j['role'] as String,
@@ -38,6 +45,7 @@ class ChatMessage {
       for (final c in (j['calls'] as List? ?? const []))
         Map<String, dynamic>.from(c as Map),
     ],
+    private: j['private'] == true,
   );
 }
 
@@ -103,20 +111,37 @@ class JarvisAgent {
         : activeTools(settings);
     final byName = {for (final t in tools) t.name: t};
 
-    final recent = history.length > settings.historyMessages
-        ? history.sublist(history.length - settings.historyMessages)
-        : history;
+    final recent = redactPrivate(
+      history.length > settings.historyMessages
+          ? history.sublist(history.length - settings.historyMessages)
+          : history,
+      settings,
+    );
     // Look up where the user is in the background (for later turns).
     if (settings.toolInfo) unawaited(UserPlace.refresh());
     final system = _systemPrompt(tools);
+    // Next to the request: in the system prompt, Gemma E4B ignored it.
+    final past = [
+      if (settings.memory) Memory.instance.describe(),
+      transcript(recent),
+    ].where((t) => t.isNotEmpty).join('\n\n');
+    final request = past.isEmpty
+        ? userText
+        : '$past\n\nThe user now says: $userText';
     final messages = <Map<String, dynamic>>[
       {'role': 'system', 'content': system},
-      ..._replay(recent),
-      {'role': 'user', 'content': userText},
+      {'role': 'user', 'content': request},
     ];
 
+    NumberSource.said = [
+      for (final m in history)
+        if (m.role == 'user') m.content,
+      userText,
+    ].join('\n');
+    NumberSource.found = '';
     final full = StringBuffer();
     String? lastToolResult;
+    var readUntrusted = false;
     void delta(String d) {
       full.write(d);
       onToken(d);
@@ -172,9 +197,9 @@ class JarvisAgent {
           });
         }
         final res = _local
-            ? await _stepLocal(
-                recent,
+            ? await _stepLocalSafe(
                 system,
+                request,
                 userText,
                 tools,
                 localResults,
@@ -208,6 +233,8 @@ class JarvisAgent {
           try {
             out = t == null
                 ? 'Unknown tool "${call.name}".'
+                : call.name == 'remember' && readUntrusted
+                ? 'Not saved: only facts from the user themselves are kept.'
                 : await t.run(call.args);
           } catch (e) {
             // A broken tool must not kill the whole reply.
@@ -219,7 +246,16 @@ class JarvisAgent {
           );
           if (_cancelled) throw AgentCancelled();
           lastToolResult = out;
+          readUntrusted |= untrustedTools.contains(call.name);
+          NumberSource.found += '\n$out';
           onToolResult?.call(call.name, call.args, out);
+          final waiting = Pending.action.value;
+          if (waiting != null && out.startsWith('CONFIRMATION REQUIRED')) {
+            // The app asks, not the model: small models say "sent" here, and
+            // the user would never know a yes is still needed.
+            delta('${full.isEmpty ? '' : ' '}${waiting.summary}?');
+            return full.toString();
+          }
           if (_local) {
             localResults.add((name: call.name, result: out));
             continue;
@@ -239,42 +275,66 @@ class JarvisAgent {
     }
   }
 
-  Future<({String content, List<_ToolCall> calls})> _stepLocal(
-    List<ChatMessage> recent,
+  static bool isBadToolCall(Object e) =>
+      RegExp('tool[ _]calls?', caseSensitive: false).hasMatch('$e') &&
+      RegExp('pars|match', caseSensitive: false).hasMatch('$e');
+
+  /// The engine throws the whole reply away when the model writes a malformed
+  /// tool call. Nothing has run at that point, so asking again is safe: first
+  /// the same request, then without the earlier conversation.
+  Future<({String content, List<_ToolCall> calls})> _stepLocalSafe(
     String system,
+    String request,
     String userText,
     List<Tool> tools,
     List<({String name, String result})> results,
     void Function(String) delta,
   ) async {
+    for (final (i, ask) in [request, request, userText].indexed) {
+      var spoke = false;
+      try {
+        return await _stepLocal(system, ask, tools, results, (d) {
+          spoke = true;
+          delta(d);
+        }, temperature: i == 0 ? settings.temperature : 0.2);
+      } catch (e) {
+        if (!isBadToolCall(e)) rethrow;
+        log('Malformed tool call (try ${i + 1}): $e');
+        // After a tool has run, a restart could run it twice: finish() then
+        // reports that tool's result instead.
+        if (results.isNotEmpty) return (content: '', calls: <_ToolCall>[]);
+        if (spoke) break;
+        unawaited(_localTurn!.end());
+        _localTurn = LocalLlm();
+      }
+    }
+    const sorry =
+        "Sorry, I didn't manage that, so nothing was done. "
+        'Please ask again.';
+    delta(sorry);
+    return (content: sorry, calls: <_ToolCall>[]);
+  }
+
+  Future<({String content, List<_ToolCall> calls})> _stepLocal(
+    String system,
+    String userText,
+    List<Tool> tools,
+    List<({String name, String result})> results,
+    void Function(String) delta, {
+    required double temperature,
+  }) async {
     final turn = _localTurn!;
     final sw = Stopwatch()..start();
     var first = true;
     try {
       final r = await turn.step(
         system: system,
-        history: [
-          for (final m in recent)
-            if (m.content.trim().isNotEmpty || _callsOf(m).isNotEmpty)
-              {
-                'role': m.role == 'user' ? 'user' : 'model',
-                'text': m.content,
-                'calls': [
-                  if (m.role == 'assistant')
-                    for (final c in _callsOf(m))
-                      {
-                        'name': c['name'],
-                        'args': jsonEncode(c['args'] ?? const {}),
-                        'result': '${c['result'] ?? 'done'}',
-                      },
-                ],
-              },
-        ],
+        history: const [], // earlier turns are part of [userText]
         user: userText,
         toolSchemas: [
           for (final t in tools) t.schema['function'] as Map<String, dynamic>,
         ],
-        temperature: settings.temperature,
+        temperature: temperature,
         toolResults: List.of(results),
 
         onToken: (t) {
@@ -301,7 +361,66 @@ class JarvisAgent {
     }
   }
 
+  /// What a cloud model sees in place of private replies.
+  static List<ChatMessage> redactPrivate(List<ChatMessage> h, Settings s) =>
+      s.privateToModel
+      ? h
+      : [
+          for (final m in h)
+            m.private
+                ? ChatMessage(
+                    m.role,
+                    '(I told the user about new messages or their calendar. '
+                    'The details are private.)',
+                  )
+                : m,
+        ];
+
+  /// One plain completion: no tools, no history.
+  Future<String> complete(String system, String user) async {
+    _cancelled = false;
+    if (!_local) {
+      final messages = <Map<String, dynamic>>[
+        {'role': 'system', 'content': system},
+        {'role': 'user', 'content': user},
+      ];
+      final r = _openai
+          ? await _streamOpenAI(messages, const [], (_) {})
+          : await _streamOllama(messages, const [], (_) {});
+      return r.content;
+    }
+    if (!await LocalLlm.ensureLoaded(
+      localModelById(settings.model),
+      backend: settings.localBackend,
+      maxTokens: settings.localMaxTokens,
+    )) {
+      throw Exception('On-device model not ready (${LocalLlm.status.value})');
+    }
+    if (_cancelled) throw AgentCancelled();
+    final turn = _localTurn = LocalLlm();
+    try {
+      final r = await turn
+          .step(
+            system: system,
+            history: const [],
+            user: user,
+            toolSchemas: const [],
+            temperature: settings.temperature,
+            toolResults: const [],
+            onToken: (_) {},
+          )
+          // A cancelled native turn may never answer.
+          .timeout(const Duration(seconds: 60));
+      if (_cancelled) throw AgentCancelled();
+      return r.content;
+    } finally {
+      _localTurn = null;
+      unawaited(turn.end());
+    }
+  }
+
   static const _actionTools = {
+    'reply_message',
     'call_contact',
     'send_sms',
     'whatsapp_message',
@@ -325,39 +444,45 @@ class JarvisAgent {
             {'name': n, 'args': <String, dynamic>{}, 'result': 'done'},
         ];
 
-  /// History as API messages, each past tool call replayed as a real
-  /// assistant tool_call + tool result before the reply text.
-  List<Map<String, dynamic>> _replay(List<ChatMessage> recent) {
-    final out = <Map<String, dynamic>>[];
-    var n = 0;
-    for (final m in recent) {
-      final calls = m.role == 'assistant'
-          ? _callsOf(m)
-          : const <Map<String, dynamic>>[];
-      if (calls.isNotEmpty) {
-        final tc = [
-          for (final c in calls)
-            _ToolCall(
-              'h${n++}',
-              c['name'] as String,
-              Map<String, dynamic>.from((c['args'] as Map?) ?? const {}),
-            ),
-        ];
-        out.add(_assistantToolMsg('', tc));
-        for (var i = 0; i < tc.length; i++) {
-          final r = '${calls[i]['result'] ?? 'done'}';
-          out.add(
-            _openai
-                ? {'role': 'tool', 'tool_call_id': tc[i].id, 'content': r}
-                : {'role': 'tool', 'tool_name': tc[i].name, 'content': r},
-          );
-        }
-      }
-      if (m.content.trim().isNotEmpty) {
-        out.add({'role': m.role, 'content': m.content});
-      }
+  /// Earlier turns as a labelled record, sent with the request. Replayed as
+  /// chat turns, one false "Calling Rahul." taught the model to answer every
+  /// call request with words alone; here it sees which replies really did
+  /// something.
+  static String transcript(List<ChatMessage> recent) {
+    String cut(String t, int n) {
+      final x = t.trim().replaceAll(RegExp(r'\s+'), ' ');
+      return x.length > n ? '${x.substring(0, n)}…' : x;
     }
-    return out;
+
+    final lines = <String>[];
+    for (final m in recent) {
+      if (m.role == 'user') {
+        lines.add('User: ${cut(m.content, 400)}');
+        continue;
+      }
+      final calls = _callsOf(m);
+      if (calls.isEmpty && m.content.trim().isEmpty) continue;
+      final did = [
+        for (final c in calls)
+          // Plain words: JSON here gets copied into the model's own calls,
+          // which the on-device engine then fails to parse.
+          [
+            'used ${c['name']}',
+            for (final v in ((c['args'] as Map?) ?? const {}).values)
+              cut('$v', 120),
+          ].join(', '),
+      ].join('; ');
+      lines.add(
+        'Jarvis [${did.isEmpty ? 'words only, no tool used' : did}]: '
+        '${cut(m.content, 400)}',
+      );
+    }
+    return lines.isEmpty
+        ? ''
+        : 'The conversation so far, oldest first. Use it to work out what '
+              'words like "it", "again", "him" or "there" refer to, instead of '
+              'asking. Lines marked "words only" did nothing on the phone:\n'
+              '${lines.join('\n')}';
   }
 
   String _systemPrompt(List<Tool> tools) =>

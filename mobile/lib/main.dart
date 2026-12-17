@@ -13,10 +13,12 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'conversation.dart';
 import 'local_llm.dart';
 import 'log.dart';
+import 'memory.dart';
 import 'model_files.dart';
 import 'settings.dart';
 import 'ui/chat_screen.dart';
 import 'orb_mode.dart';
+import 'proactive.dart';
 import 'ui/orb_panel.dart';
 import 'voice.dart';
 import 'wake_word.dart';
@@ -91,6 +93,8 @@ class _BootScreenState extends State<BootScreen> {
       if (llmErr != null) log('On-device LLM unavailable: $llmErr');
       final convo = Conversation(store, voice);
       await convo.load();
+      await Memory.instance.load();
+      await Proactive(store, voice, convo).attach();
       if (!mounted) return;
       Navigator.of(context).pushReplacement(
         MaterialPageRoute(

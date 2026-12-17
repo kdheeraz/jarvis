@@ -67,7 +67,7 @@ void main() {
       c,
     ) async {
       calls.add('${c.method} ${c.arguments}');
-      if (c.method == 'findContacts') {
+      if (c.method == 'contacts') {
         return {
           'ok': true,
           'message': '1',
@@ -105,7 +105,7 @@ void main() {
   }
 
   for (final c in [
-    ('Call mom', 'findContacts'),
+    ('Call mom', 'contacts'),
     ('Wake me up at 6:30 tomorrow morning', 'alarm'),
     ('Open Spotify', 'openApp'),
     ('Navigate to Indira Gandhi International Airport, Delhi', 'navigate'),

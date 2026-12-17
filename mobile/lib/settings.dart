@@ -133,6 +133,23 @@ class Settings {
   bool wakeWord = false; // "Hey Jarvis" (offline, always-on mic)
   double wakeSensitivity = 0.5; // 0..1
   int webSearchResults = 3;
+
+  bool memory = true; // facts about the user, kept on the phone
+
+  // Speak first (proactive.dart)
+  bool proactive = false;
+  bool proactiveCloud = false; // message text may go to a cloud LLM
+  bool proactiveHeadsetOnly = false;
+  List<String> proactiveApps = ['com.whatsapp', 'com.whatsapp.w4b'];
+  String proactiveNote = ''; // the user's own rules, in plain words
+  int proactiveMaxPerHour = 6;
+  int quietStart = 22, quietEnd = 7; // hours; equal = no quiet hours
+  bool morningBrief = true;
+  int briefHour = 7;
+  int eventLeadMinutes = 10; // 0 = no reminders
+
+  /// May message and calendar contents be given to the main model?
+  bool get privateToModel => spec.kind == ApiKind.local || proactiveCloud;
   bool toolPhone = true; // calls, SMS, WhatsApp, apps, Chrome, Maps, alarms…
   bool confirmActions = true; // calls & SMS wait for the user's "yes"
   String mediaApp = 'youtube'; // youtube | youtube_music | spotify | custom
@@ -188,6 +205,18 @@ class Settings {
     'wakeWord': wakeWord,
     'wakeSensitivity': wakeSensitivity,
     'webSearchResults': webSearchResults,
+    'memory': memory,
+    'proactive': proactive,
+    'proactiveCloud': proactiveCloud,
+    'proactiveHeadsetOnly': proactiveHeadsetOnly,
+    'proactiveApps': proactiveApps,
+    'proactiveNote': proactiveNote,
+    'proactiveMaxPerHour': proactiveMaxPerHour,
+    'quietStart': quietStart,
+    'quietEnd': quietEnd,
+    'morningBrief': morningBrief,
+    'briefHour': briefHour,
+    'eventLeadMinutes': eventLeadMinutes,
     'searchProvider': searchProvider,
     'toolPhone': toolPhone,
     'confirmActions': confirmActions,
@@ -253,6 +282,20 @@ class Settings {
     wakeWord = v('wakeWord', wakeWord);
     wakeSensitivity = v('wakeSensitivity', wakeSensitivity);
     webSearchResults = v('webSearchResults', webSearchResults);
+    memory = v('memory', memory);
+    proactive = v('proactive', proactive);
+    proactiveCloud = v('proactiveCloud', proactiveCloud);
+    proactiveHeadsetOnly = v('proactiveHeadsetOnly', proactiveHeadsetOnly);
+    if (j['proactiveApps'] is List) {
+      proactiveApps = [for (final p in j['proactiveApps'] as List) '$p'];
+    }
+    proactiveNote = v('proactiveNote', proactiveNote);
+    proactiveMaxPerHour = v('proactiveMaxPerHour', proactiveMaxPerHour);
+    quietStart = v('quietStart', quietStart);
+    quietEnd = v('quietEnd', quietEnd);
+    morningBrief = v('morningBrief', morningBrief);
+    briefHour = v('briefHour', briefHour);
+    eventLeadMinutes = v('eventLeadMinutes', eventLeadMinutes);
     searchProvider = v('searchProvider', searchProvider);
     toolPhone = v('toolPhone', toolPhone);
     confirmActions = v('confirmActions', confirmActions);

@@ -176,6 +176,7 @@ class WakeWord {
     log('Wake word: "${keyword.replaceAll('_', ' ').toLowerCase()}"');
     _serial(() async {
       await _stop(); // free the mic for the recogniser
+      voice.interrupt(); // Jarvis may be speaking first: let the user in
       await voice.chime();
       if (_foreground) {
         onWake?.call();

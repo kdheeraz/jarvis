@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'agent.dart';
 import 'log.dart';
 import 'phone_tools.dart';
+import 'proactive.dart' show privateTools;
 import 'settings.dart';
 import 'speech_text.dart';
 import 'voice.dart';
@@ -91,6 +92,7 @@ class Conversation extends ChangeNotifier {
     await _localTurn(
       yes ? 'Yes' : 'Cancel',
       yes ? await p.run() : 'Okay, cancelled.',
+      did: yes ? p.summary : null,
       spoken: voice.state.value != VoiceState.off || store.s.speakReplies,
     );
   }
@@ -100,9 +102,23 @@ class Conversation extends ChangeNotifier {
     String userText,
     String replyText, {
     required bool spoken,
+    String? did, // the confirmed action, for the model's record
   }) async {
     messages.add(ChatMessage('user', userText));
-    messages.add(ChatMessage('assistant', replyText));
+    messages.add(
+      ChatMessage(
+        'assistant',
+        replyText,
+        calls: [
+          if (did != null)
+            {
+              'name': 'the confirmed action',
+              'args': {'action': did},
+              'result': replyText,
+            },
+        ],
+      ),
+    );
     notifyListeners();
     if (spoken) {
       voice.beginReply();
@@ -112,9 +128,32 @@ class Conversation extends ChangeNotifier {
     await _save();
   }
 
+  /// Runs before every user turn (background model work must stop).
+  void Function()? beforeTurn;
+
+  /// Jarvis speaks first. Returns once he has finished talking.
+  Future<void> announce(String text) async {
+    messages.add(ChatMessage('assistant', text, private: true));
+    notifyListeners();
+    final chunker = SentenceChunker();
+    final parts = [...chunker.add(text), ?chunker.flush()];
+    voice.beginReply();
+    for (final p in parts) {
+      final say = stripMarkdownForSpeech(p);
+      if (say.isNotEmpty) voice.speak(say);
+    }
+    voice.endReply();
+    await _save();
+    final giveUp = DateTime.now().add(const Duration(minutes: 2));
+    while (!await voice.quiet() && DateTime.now().isBefore(giveUp)) {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+  }
+
   Future<void> send(String text, {bool spoken = false}) async {
     text = text.trim();
     if (text.isEmpty) return;
+    beforeTurn?.call();
     if (busy) _cancelTurn();
     final s = store.s;
 
@@ -123,7 +162,12 @@ class Conversation extends ChangeNotifier {
     if (pending != null) {
       Pending.action.value = null;
       if (Pending.isYes(text)) {
-        await _localTurn(text, await pending.run(), spoken: spoken);
+        await _localTurn(
+          text,
+          await pending.run(),
+          spoken: spoken,
+          did: pending.summary,
+        );
         return;
       }
       if (Pending.isNo(text)) {
@@ -172,6 +216,7 @@ class Conversation extends ChangeNotifier {
         onToolCall: (name, args) {
           if (turn != _turn) return;
           tools.add(name);
+          if (privateTools.contains(name)) reply.private = true;
           activeTool = name;
           notifyListeners();
         },

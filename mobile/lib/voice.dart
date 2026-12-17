@@ -815,6 +815,13 @@ class VoiceEngine {
     if (_voiceOn) state.value = VoiceState.thinking;
   }
 
+  /// Nothing queued, being synthesised or playing.
+  Future<bool> quiet() async =>
+      !_replyOpen &&
+      !_synthBusy &&
+      _queue.isEmpty &&
+      await player.pendingMs() <= 0;
+
   /// Queue a sentence to speak.
   void speak(String sentence) {
     _queue.add(sentence);

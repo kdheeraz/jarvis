@@ -28,7 +28,7 @@ class PhoneActions(private val activity: Activity, messenger: BinaryMessenger) {
             val a = { k: String -> call.argument<Any>(k) }
             val r: Map<String, Any?> = try {
                 when (call.method) {
-                    "findContacts" -> findContacts(a("query") as String)
+                    "contacts" -> contacts()
                     "call" -> call(a("number") as String)
                     "sms" -> sms(a("number") as String, a("text") as String)
                     "whatsapp" -> whatsapp(a("number") as String?, a("text") as String)
@@ -64,35 +64,36 @@ class PhoneActions(private val activity: Activity, messenger: BinaryMessenger) {
 
     // ------------------------------------------------------------ contacts
 
-    private fun findContacts(query: String): Map<String, Any?> {
+    /** All of them: choosing the right one happens in contact_match.dart. */
+    private fun contacts(): Map<String, Any?> {
         val proj = arrayOf(
             ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
             ContactsContract.CommonDataKinds.Phone.NUMBER,
             ContactsContract.CommonDataKinds.Phone.TYPE,
             ContactsContract.CommonDataKinds.Phone.LABEL,
             ContactsContract.CommonDataKinds.Phone.IS_SUPER_PRIMARY,
+            ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
         )
         val out = mutableListOf<Map<String, Any?>>()
         val seen = HashSet<String>()
         activity.contentResolver.query(
             ContactsContract.CommonDataKinds.Phone.CONTENT_URI, proj,
-            "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
-            arrayOf("%$query%"),
+            null, null,
             "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} ASC"
         )?.use { c ->
-            while (c.moveToNext() && out.size < 15) {
+            while (c.moveToNext() && out.size < 10000) {
                 val name = c.getString(0) ?: continue
                 val number = c.getString(1) ?: continue
-                val key = name + "|" + number.filter { it.isDigit() || it == '+' }
+                val key = c.getString(5) + "|" + number.filter { it.isDigit() || it == '+' }
                 if (!seen.add(key)) continue
                 val label = ContactsContract.CommonDataKinds.Phone.getTypeLabel(
                     activity.resources, c.getInt(2), c.getString(3) ?: ""
                 ).toString()
-                out.add(mapOf("name" to name, "number" to number, "label" to label,
+                out.add(mapOf("id" to c.getString(5), "name" to name, "number" to number, "label" to label,
                     "primary" to (c.getInt(4) == 1)))
             }
         }
-        return ok("${out.size} match(es)", mapOf("contacts" to out))
+        return ok("${out.size} contact numbers read", mapOf("contacts" to out))
     }
 
     // --------------------------------------------------------- calls / sms
@@ -112,7 +113,14 @@ class PhoneActions(private val activity: Activity, messenger: BinaryMessenger) {
     }
 
     private fun whatsapp(number: String?, text: String): Map<String, Any?> {
-        val digits = number?.filter { it.isDigit() } ?: ""
+        // WhatsApp needs the country code: without it "98765…" is read as +98.
+        val tm = activity.getSystemService(android.telephony.TelephonyManager::class.java)
+        val country = tm.simCountryIso.ifEmpty { tm.networkCountryIso }
+            .ifEmpty { java.util.Locale.getDefault().country }.uppercase()
+        val full = number?.let {
+            android.telephony.PhoneNumberUtils.formatNumberToE164(it, country) ?: it
+        }
+        val digits = full?.filter { it.isDigit() } ?: ""
         val url = if (digits.isNotEmpty())
             "https://api.whatsapp.com/send?phone=$digits&text=${Uri.encode(text)}"
         else "https://api.whatsapp.com/send?text=${Uri.encode(text)}"

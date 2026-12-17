@@ -7,7 +7,9 @@ import 'package:http/http.dart' as http;
 import 'package:math_expressions/math_expressions.dart';
 
 import 'info_tools.dart';
+import 'memory.dart';
 import 'phone_tools.dart';
+import 'proactive.dart';
 import 'settings.dart';
 
 /// A tool the LLM can call — mirrors backend/app/tools/builtin/*.
@@ -34,6 +36,8 @@ List<Tool> activeTools(Settings s) => [
   if (s.toolWebSearch) webSearchTool(s),
   if (s.toolInfo) ...infoTools(),
   if (s.toolPhone) ...phoneTools(s),
+  if (s.proactive) ...proactiveTools(s),
+  if (s.memory) ...memoryTools(),
 ];
 
 final calculatorTool = Tool(

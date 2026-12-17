@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:http/http.dart' as http;
 
+import 'contact_match.dart';
 import 'log.dart';
 import 'settings.dart';
 import 'tools.dart';
@@ -35,22 +36,40 @@ Future<String?> _permProblem(Permission p, String name) async {
   }
 }
 
-/// Contacts matching [query], or the reason the lookup itself failed.
-Future<({List<Map> list, String? problem})> _findContacts(String query) async {
+/// Every contact with a phone number, or why they can't be read.
+Future<({List<Contact> list, String? problem})> _contacts() async {
   final denied = await _permProblem(Permission.contacts, 'Contacts');
-  if (denied != null) return (list: const <Map>[], problem: denied);
-  final r = await _act('findContacts', {'query': query});
+  if (denied != null) return (list: const <Contact>[], problem: denied);
+  final r = await _act('contacts', {});
   if (r['ok'] != true) {
     return (
-      list: const <Map>[],
+      list: const <Contact>[],
       problem: 'Contact lookup failed: ${r['message']}',
     );
   }
-  final list = ((r['contacts'] as List?) ?? []).cast<Map>();
   return (
-    list: list,
-    problem: list.isEmpty ? 'No contact matches "$query".' : null,
+    list: [
+      for (final c in (r['contacts'] as List?) ?? const [])
+        Contact.fromMap(c as Map),
+    ],
+    problem: null,
   );
+}
+
+/// What the user said and what tools returned this turn: the only places,
+/// besides contacts, a phone number may come from.
+class NumberSource {
+  static String said = '';
+  static String found = '';
+
+  static bool _has(String text, String number) {
+    final d = digitsOf(number);
+    return d.length >= 3 &&
+        RegExp(r'\+?\d[\d\s\-()]*').allMatches(text).any((m) {
+          final x = digitsOf(m.group(0)!);
+          return x == d || sameNumber(x, d);
+        });
+  }
 }
 
 /// An action that changes something in the real world (call / SMS). The app —
@@ -157,64 +176,107 @@ class Pending {
 
 final _digitsRe = RegExp(r'^[+\d][\d\s\-()]{5,}$');
 
-/// Resolve "mom" / "+91 98…" to a single number, or explain what's ambiguous.
-Future<({String? number, String label, String? problem})> _resolve(
-  String who,
-) async {
+typedef Recipient = ({
+  String? number,
+  String label,
+  String? problem,
+
+  /// The user clearly named this person or number; otherwise always confirm.
+  bool sure,
+});
+
+/// Resolve "mom" / "+91 98…" to a single number, or explain what's unclear.
+Future<Recipient> _resolve(String who) async {
   who = who.trim();
+  Recipient no(String why) =>
+      (number: null, label: who, problem: why, sure: false);
+  if (who.isEmpty) return no('No contact name was given.');
+
   if (_digitsRe.hasMatch(who)) {
-    return (
-      number: who.replaceAll(RegExp(r'[\s\-()]'), ''),
-      label: who,
-      problem: null,
-    );
-  }
-  if (who.isEmpty) {
-    return (number: null, label: who, problem: 'No contact name was given.');
-  }
-  final found = await _findContacts(who);
-  if (found.problem != null) {
-    return (number: null, label: who, problem: found.problem);
-  }
-  final list = found.list;
-  final names = list.map((c) => c['name']).toSet();
-  // Prefer an exact (case-insensitive) name match when several people match.
-  var pool = list;
-  if (names.length > 1) {
-    final exact = list
-        .where((c) => (c['name'] as String).toLowerCase() == who.toLowerCase())
-        .toList();
-    if (exact.isEmpty) {
+    final number = who.replaceAll(RegExp(r'[\s\-()]'), '');
+    final said = NumberSource._has(NumberSource.said, number);
+    final known = [
+      for (final c in (await _contacts()).list)
+        if (sameNumber(c.number, number)) c,
+    ];
+    if (known.isNotEmpty) {
+      final c = known.first;
       return (
-        number: null,
-        label: who,
-        problem:
-            'Several contacts match "$who": ${names.take(8).join(', ')}. '
-            'Ask the user which one.',
+        number: c.number,
+        label: '${c.name} (${c.number})',
+        problem: null,
+        sure: said,
       );
     }
-    pool = exact;
+    // Models sometimes make numbers up. Never dial one of those.
+    if (!said && !NumberSource._has(NumberSource.found, number)) {
+      log('Refused a number the user never gave');
+      return no(
+        'That number is not in the contacts and the user did not say it, so '
+        'it was not used. Call this tool again with the contact\'s name, or '
+        'ask the user for the number.',
+      );
+    }
+    return (number: number, label: number, problem: null, sure: said);
+  }
+
+  final all = await _contacts();
+  if (all.problem != null) return no(all.problem!);
+  final m = matchContacts(who, all.list);
+  if (m.hits.isEmpty) {
+    return no(
+      'No contact is called "$who" or anything similar. Ask the user how the '
+      'name is saved. Do not guess a number.',
+    );
+  }
+  final people = <String, List<Contact>>{};
+  for (final c in m.hits) {
+    (people[c.id] ??= []).add(c);
+  }
+  // The same person saved twice (phone + SIM) isn't a choice.
+  final distinct = <List<Contact>>[];
+  for (final p in people.values) {
+    final twin = distinct.any(
+      (d) =>
+          d.first.name.toLowerCase() == p.first.name.toLowerCase() &&
+          p.every((c) => d.any((x) => sameNumber(x.number, c.number))),
+    );
+    if (!twin) distinct.add(p);
+  }
+  if (distinct.length > 1) {
+    return no(
+      'Several contacts match "$who": '
+      '${distinct.take(8).map((p) => '${p.first.name} (${p.first.number})').join(', ')}. '
+      'Ask the user which one. Do not choose for them.',
+    );
   }
   // One person: primary number, else mobile, else the first.
+  final pool = distinct.first;
   final pick = pool.firstWhere(
-    (c) => c['primary'] == true,
+    (c) => c.primary,
     orElse: () => pool.firstWhere(
-      (c) => '${c['label']}'.toLowerCase().contains('mobile'),
+      (c) => c.label.toLowerCase().contains('mobile'),
       orElse: () => pool.first,
     ),
   );
   final others = pool.length - 1;
+  log('Contact match: score ${m.score}');
   return (
-    number: pick['number'] as String,
+    number: pick.number,
     label:
-        '${pick['name']} (${pick['label']}, ${pick['number']})'
+        '${pick.name} (${pick.label}, ${pick.number})'
         '${others > 0 ? ' — $others other number(s) on file' : ''}',
     problem: null,
+    sure: m.score >= sureScore,
   );
 }
 
-Future<String> _confirmOrRun(Settings s, PendingAction a) async {
-  if (!s.confirmActions) return '${a.summary}: ${await a.run()}';
+Future<String> _confirmOrRun(
+  Settings s,
+  PendingAction a, {
+  required bool sure,
+}) async {
+  if (!s.confirmActions && sure) return '${a.summary}: ${await a.run()}';
   Pending.action.value = a;
   return 'CONFIRMATION REQUIRED. Ask the user exactly one short question: '
       '"${a.summary}?" and stop. Do NOT call this tool again — the app '
@@ -224,7 +286,8 @@ Future<String> _confirmOrRun(Settings s, PendingAction a) async {
 List<Tool> phoneTools(Settings s) => [
   Tool(
     'call_contact',
-    'Place a phone call to a contact name or a phone number.',
+    'Place a phone call. Pass the name just as the user said it: this tool '
+        'finds the contact itself, also with a different spelling.',
     {
       'type': 'object',
       'properties': {
@@ -243,6 +306,7 @@ List<Tool> phoneTools(Settings s) => [
           final x = await _act('call', {'number': r.number});
           return x['ok'] == true ? 'Calling.' : 'Call failed: ${x['message']}';
         }),
+        sure: r.sure,
       );
     },
   ),
@@ -271,13 +335,15 @@ List<Tool> phoneTools(Settings s) => [
               ? 'Message sent.'
               : 'SMS failed: ${x['message']}';
         }),
+        sure: r.sure,
       );
     },
   ),
   Tool(
     'whatsapp_message',
-    'Open WhatsApp with a message pre-filled for a contact (the user '
-        'taps send). Omit "who" to pick the chat in WhatsApp.',
+    'Start a new WhatsApp message to a contact: opens WhatsApp with it '
+        'pre-filled (the user taps send). Omit "who" to pick the chat in '
+        'WhatsApp.${s.proactive ? ' To answer someone who just wrote, use reply_message instead.' : ''}',
     {
       'type': 'object',
       'properties': {
@@ -303,7 +369,8 @@ List<Tool> phoneTools(Settings s) => [
   ),
   Tool(
     'find_contact',
-    'Look up phone numbers for a contact name.',
+    'Tell the user a contact\'s phone number. Not needed before calling or '
+        'messaging: those tools take the name directly.',
     {
       'type': 'object',
       'properties': {
@@ -314,10 +381,13 @@ List<Tool> phoneTools(Settings s) => [
     (a) async {
       final name = '${a['name'] ?? ''}'.trim();
       if (name.isEmpty) return 'No contact name was given.';
-      final found = await _findContacts(name);
-      if (found.problem != null) return found.problem!;
-      return found.list
-          .map((c) => '${c['name']} — ${c['label']}: ${c['number']}')
+      final all = await _contacts();
+      if (all.problem != null) return all.problem!;
+      final m = matchContacts(name, all.list);
+      if (m.hits.isEmpty) return 'No contact matches "$name".';
+      return m.hits
+          .take(10)
+          .map((c) => '${c.name} — ${c.label}: ${c.number}')
           .join('\n');
     },
   ),

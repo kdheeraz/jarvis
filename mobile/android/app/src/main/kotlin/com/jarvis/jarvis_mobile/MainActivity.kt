@@ -43,6 +43,7 @@ class MainActivity : FlutterActivity() {
     private var llmInitError: String? = null
     private val am by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     private var assistChannel: MethodChannel? = null
+    private var notify: NotifyBridge? = null
     /**
      * Opened as the assistant before Dart asked: delivered on "pending".
      * "overlay" = summoned over another app (show just the orb),
@@ -88,6 +89,7 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         stt = AndroidStt(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
         PhoneActions(this, flutterEngine.dartExecutor.binaryMessenger)
+        notify = NotifyBridge(this, flutterEngine.dartExecutor.binaryMessenger)
         // Never let the on-device LLM runtime take the app down at launch.
         llm = try {
             LocalLlm(applicationContext, flutterEngine.dartExecutor.binaryMessenger)
@@ -296,6 +298,7 @@ class MainActivity : FlutterActivity() {
         // Detection runs in this activity's Dart engine: without it the
         // "listening" notification would be a lie.
         stopService(Intent(this, WakeService::class.java))
+        notify?.destroy()
         stop()
         stt?.destroy()
         llm?.destroy()

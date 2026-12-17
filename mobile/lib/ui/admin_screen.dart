@@ -15,6 +15,8 @@ import '../local_llm.dart';
 import '../log.dart';
 import '../main.dart' show jarvisCyan;
 import '../model_files.dart';
+import '../memory.dart';
+import '../proactive.dart';
 import '../settings.dart';
 import '../voice.dart';
 
@@ -605,6 +607,190 @@ class _AdminScreenState extends State<AdminScreen> {
               ),
             if (s.searchProvider == 'tavily')
               _field(_tavilyKey, 'Tavily key', hint: 'tvly-…'),
+            _section('Memory'),
+            SwitchListTile(
+              title: const Text('Remember things about me'),
+              subtitle: const Text(
+                'Short facts you tell Jarvis, saved only on this phone. They '
+                'are sent with your requests to the model you chose above.',
+              ),
+              value: s.memory,
+              onChanged: (v) => _set(() => s.memory = v),
+            ),
+            ListenableBuilder(
+              listenable: Memory.instance,
+              builder: (_, _) {
+                final m = Memory.instance;
+                return Column(
+                  children: [
+                    for (var i = 0; i < m.facts.length; i++)
+                      ListTile(
+                        dense: true,
+                        title: Text(m.facts[i]),
+                        trailing: IconButton(
+                          tooltip: 'Forget',
+                          icon: const Icon(Icons.close, size: 18),
+                          onPressed: () => m.forget(i + 1),
+                        ),
+                      ),
+                    ListTile(
+                      leading: const Icon(Icons.add),
+                      title: Text(
+                        'Add a fact (${m.facts.length} of ${Memory.maxFacts})',
+                      ),
+                      onTap: () async {
+                        final t = await _prompt1('Remember that…');
+                        if (t == null || t.trim().isEmpty) return;
+                        _toast(await m.remember(t));
+                      },
+                    ),
+                    if (m.facts.isNotEmpty)
+                      ListTile(
+                        leading: const Icon(Icons.delete_outline),
+                        title: const Text('Forget everything'),
+                        onTap: () async {
+                          if (await _confirm(
+                            'Forget everything?',
+                            'Deletes all remembered facts from this phone.',
+                          )) {
+                            await m.clear();
+                          }
+                        },
+                      ),
+                  ],
+                );
+              },
+            ),
+            _section('Speak first'),
+            SwitchListTile(
+              title: const Text('Let Jarvis speak first'),
+              subtitle: const Text(
+                'He reads new messages and tells you when something matters. '
+                'One-time codes are skipped. Works while Jarvis is open or in '
+                'the background, not after you swipe him away.',
+              ),
+              value: s.proactive,
+              onChanged: (v) => _set(() => s.proactive = v),
+            ),
+            if (s.proactive) ...[
+              OnResume(
+                builder: (_) => Column(
+                  children: [
+                    _permissionTile(
+                      'Notification access',
+                      'Needed to see messages. If Android blocks it: App info '
+                          '→ ⋮ → Allow restricted settings, then try again.',
+                      Proactive.hasAccess(),
+                      Proactive.openAccess,
+                    ),
+                    _permissionTile(
+                      'Calendar',
+                      'For event reminders and the morning briefing.',
+                      Proactive.hasCalendar(),
+                      Proactive.askCalendar,
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                child: Wrap(
+                  spacing: 8,
+                  children: [
+                    for (final e in messageApps.entries)
+                      FilterChip(
+                        label: Text(e.value),
+                        selected: s.proactiveApps.contains(e.key),
+                        onSelected: (on) => _set(
+                          () => s.proactiveApps = [
+                            for (final p in s.proactiveApps)
+                              if (p != e.key) p,
+                            if (on) e.key,
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              SwitchListTile(
+                title: const Text('Only with headphones'),
+                subtitle: const Text('Never read messages on the loudspeaker'),
+                value: s.proactiveHeadsetOnly,
+                onChanged: (v) => _set(() => s.proactiveHeadsetOnly = v),
+              ),
+              SwitchListTile(
+                title: const Text('Let my cloud model read messages'),
+                subtitle: const Text(
+                  'Off: only the on-device Gemma model reads them. Without it '
+                  'Jarvis just says who wrote.',
+                ),
+                value: s.proactiveCloud,
+                onChanged: (v) => _set(() => s.proactiveCloud = v),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 6,
+                ),
+                child: TextFormField(
+                  initialValue: s.proactiveNote,
+                  onChanged: (v) => _set(() => s.proactiveNote = v),
+                  maxLines: 3,
+                  minLines: 1,
+                  decoration: const InputDecoration(
+                    labelText: 'Your rules (optional)',
+                    hintText:
+                        'Always tell me about Mom. Ignore the office group.',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
+              _intSlider(
+                'Speak first at most this often per hour',
+                s.proactiveMaxPerHour,
+                1,
+                20,
+                (v) => s.proactiveMaxPerHour = v,
+              ),
+              _intSlider(
+                'Quiet from (hour)',
+                s.quietStart,
+                0,
+                23,
+                (v) => s.quietStart = v,
+              ),
+              _intSlider(
+                'Quiet until (hour)',
+                s.quietEnd,
+                0,
+                23,
+                (v) => s.quietEnd = v,
+              ),
+              _intSlider(
+                'Event reminder, minutes before (0 = off)',
+                s.eventLeadMinutes,
+                0,
+                60,
+                (v) => s.eventLeadMinutes = v,
+                step: 5,
+              ),
+              SwitchListTile(
+                title: const Text('Morning briefing'),
+                subtitle: const Text(
+                  'When you first use the phone: weather, events, messages',
+                ),
+                value: s.morningBrief,
+                onChanged: (v) => _set(() => s.morningBrief = v),
+              ),
+              if (s.morningBrief)
+                _intSlider(
+                  'Briefing from (hour)',
+                  s.briefHour,
+                  4,
+                  12,
+                  (v) => s.briefHour = v,
+                ),
+            ],
             _section('Voice — speech output (Jarvis medium, on-device)'),
             _slider(
               'Speaking pace (length scale, higher = slower)',
@@ -1033,6 +1219,27 @@ class _AdminScreenState extends State<AdminScreen> {
       ),
     );
   }
+
+  Widget _permissionTile(
+    String title,
+    String why,
+    Future<bool> granted,
+    Future<void> Function() ask,
+  ) => FutureBuilder<bool>(
+    future: granted,
+    builder: (_, snap) {
+      final ok = snap.data == true;
+      return ListTile(
+        leading: Icon(
+          ok ? Icons.check_circle : Icons.info_outline,
+          color: ok ? Colors.greenAccent : Colors.amber,
+        ),
+        title: Text(title),
+        subtitle: Text(ok ? 'Allowed' : '$why Tap to allow.'),
+        onTap: ok ? null : ask,
+      );
+    },
+  );
 
   Widget _section(String t) => Padding(
     padding: const EdgeInsets.fromLTRB(16, 24, 16, 4),
